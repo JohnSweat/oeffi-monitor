@@ -1,0 +1,119 @@
+# Öffi Monitor
+
+Abfahrtsanzeige der Wiener Linien für ein älteres Android-Tablet (ab Android 7).
+Die App zeigt im Vollbild die nächsten Abfahrten in Echtzeit, aktualisiert sich
+alle 20 Sekunden und hält den Bildschirm an. Neue Versionen holt sie sich selbst
+über WLAN (stündliche Prüfung der GitHub-Releases), ein PC wird nur für die
+Ersteinrichtung gebraucht.
+
+## Haltestellen einstellen
+
+Im Code sind keine Haltestellen hinterlegt. Sie werden einmal am Tablet
+eingetragen und bleiben bei Updates erhalten:
+
+- **lange auf die Uhrzeit drücken** → Einstellungen → RBL-Nummern eintragen, oder
+- bei der Installation in `install.bat` eingeben, oder per ADB:
+  `adb shell am start -n at.oeffimonitor/.MainActivity --es rbls "1234,5678"`
+
+RBL-Nummern stehen in der
+[Haltepunkte-Liste](https://www.wienerlinien.at/ogd_realtime/doku/ogd/wienerlinien-ogd-haltepunkte.csv)
+der Wiener Linien (Spalte `StopID`). Eine Haltestelle hat meist eine Nummer je
+Fahrtrichtung. Optional lässt sich die Anzeige auf bestimmte Linien beschränken.
+
+Datenquelle: Wiener Linien, Echtzeitdaten über data.gv.at, Lizenz CC BY 4.0.
+
+## APK herunterladen
+
+Jeder Push auf `main` baut die App automatisch (GitHub Actions). Die fertige
+Datei liegt unter **Releases → neueste Version → `oeffi-monitor.apk`**, dazu
+`install.bat` für Windows.
+
+## Einmalige Einrichtung am Tablet
+
+1. **Entwickleroptionen freischalten:** Einstellungen → Telefoninfo/Tabletinfo →
+   7× auf „Build-Nummer“ tippen.
+2. **USB-Debugging einschalten:** Einstellungen → System → Entwickleroptionen →
+   „USB-Debugging“ an. Bei manchen Herstellern zusätzlich „Nur Laden zulassen: ADB-Debugging“
+   an, falls vorhanden.
+3. **Für den Kiosk-Modus alle Konten entfernen:** Einstellungen → Konten →
+   alle Konten (Google, Hersteller-Konto) entfernen. Android erlaubt den Kiosk-Modus
+   (Device Owner) nur auf einem Gerät ohne Konten. Am einfachsten ist ein frisch
+   zurückgesetztes Tablet, bei dem man die Kontoanmeldung überspringt.
+4. **Energiesparen des Herstellers ausschalten** (damit die App nach dem
+   Neustart startet), z. B. bei Huawei: Einstellungen → Akku → App-Start →
+   „Öffi Monitor“ auf manuell verwalten und alle drei Schalter an.
+
+## Installation vom Windows-PC (ohne Root)
+
+1. [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)
+   für Windows herunterladen und entpacken.
+2. `oeffi-monitor.apk` und `install.bat` aus dem Release in den entpackten
+   Ordner `platform-tools` kopieren (dort liegt `adb.exe`).
+3. Tablet per USB anschließen und am Tablet „USB-Debugging zulassen“ bestätigen.
+4. `install.bat` doppelklicken. Das Skript installiert die App, stellt ein, dass
+   der Bildschirm am Ladegerät anbleibt, fragt nach den Haltestellen, startet
+   die App und fragt, ob der Kiosk-Modus eingerichtet werden soll.
+
+Von Hand geht es so:
+
+```
+adb install -r oeffi-monitor.apk
+adb shell settings put global stay_on_while_plugged_in 7
+adb shell dpm set-device-owner at.oeffimonitor/.AdminReceiver
+adb shell am start -n at.oeffimonitor/.MainActivity --es rbls "1234,5678"
+```
+
+Nach der Einrichtung kann USB-Debugging wieder ausgeschaltet werden
+(Entwickleroptionen). Updates laufen ohnehin über WLAN.
+
+**Updates:** passieren automatisch. Die App prüft 2 Minuten nach dem Start und
+danach stündlich das neueste Release dieses Repos. Ist dort eine höhere Version,
+lädt sie die APK und installiert sie. Mit Kiosk-Modus (Device Owner) geschieht
+das ohne Rückfrage, ohne Device Owner erscheint am Tablet einmal „Installieren?“.
+Android nimmt das Update nur an, wenn es mit demselben Schlüssel signiert ist
+wie die installierte App. Den Update-Status sieht man in den Einstellungen,
+dort kann man auch sofort prüfen lassen.
+
+Dafür muss das Repo **öffentlich** sein, sonst kann das Tablet die Releases
+nicht ohne Zugangsdaten lesen. Von Hand geht ein Update weiterhin mit
+`adb install -r oeffi-monitor.apk`.
+
+## Kiosk-Modus
+
+Mit Device Owner (Schritt `dpm set-device-owner`) macht die App selbst:
+
+- Sie heftet sich an (Lock Task): Home, Übersicht und Statusleiste sind gesperrt.
+- Sie wird zum Startbildschirm und startet nach jedem Neustart automatisch.
+- Der Sperrbildschirm wird übersprungen (wenn keine PIN gesetzt ist).
+- Der Bildschirm bleibt am Ladegerät an.
+
+**Wieder herauskommen:** lange auf die Uhrzeit drücken → „Kiosk pausieren“
+(vorübergehend) oder „Device Owner aufheben“ (komplett entfernen).
+
+Klappt `dpm set-device-owner` nicht (Meldung „already some accounts“ oder
+„already provisioned“), gibt es den einfachen Kiosk ohne Device Owner:
+
+1. Einstellungen → Sicherheit → Bildschirmfixierung einschalten.
+2. In der App lange auf die Uhrzeit drücken → „Bildschirm anheften“ anhaken.
+3. Beim Druck auf die Home-Taste „Öffi Monitor“ als Startbildschirm wählen
+   („Immer“), damit sie nach einem Neustart wieder startet.
+
+## Nachtmodus
+
+Zwischen 23 und 6 Uhr wird der Bildschirm stark gedimmt (in den Einstellungen
+abschaltbar).
+
+## Technik
+
+- Kotlin, nur Android-Framework, keine weiteren Bibliotheken, minSdk 24.
+- API: `https://www.wienerlinien.at/ogd_realtime/monitor?stopId=…&activateTrafficInfo=stoerungkurz&activateTrafficInfo=stoerunglang`
+- Android 7 kennt manche neueren Stammzertifikate nicht (z. B. Let’s Encrypt).
+  Sie liegen deshalb unter `app/src/main/res/raw` bei.
+- Signatur: Der Schlüssel liegt AES-256-verschlüsselt in
+  `signing/oeffi-monitor.jks.enc`. Das Passwort steht nur im GitHub-Secret
+  `SIGNING_PASSWORD` (Settings → Secrets and variables → Actions) und beim
+  Besitzer im Passwortmanager. Beim allerersten Build erzeugt die CI den
+  Schlüssel selbst und legt ihn verschlüsselt ins Repo. Ohne das Secret baut die
+  CI nur zur Probe und veröffentlicht nichts. Geht das Passwort verloren, kann die installierte App
+  keine Updates mehr annehmen: dann einmal per ADB deinstallieren, Schlüsseldatei
+  löschen, neues Passwort setzen und neu einrichten.

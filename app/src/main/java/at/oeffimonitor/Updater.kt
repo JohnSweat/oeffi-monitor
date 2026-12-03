@@ -1,0 +1,249 @@
+package at.oeffimonitor
+
+import android.app.PendingIntent
+import android.app.admin.DevicePolicyManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.os.Build
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * Selbst-Update über WLAN: prüft das neueste GitHub-Release und installiert eine neuere
+ * oeffi-monitor.apk. Als Device Owner geschieht das ohne Rückfrage, sonst fragt Android nach.
+ *
+ * Sicherheit: Android installiert ein Update nur, wenn es mit demselben Schlüssel signiert ist
+ * wie die installierte App. Zusätzlich prüft die App Paketname, Version, Dateigröße und
+ * Signatur selbst, bevor sie überhaupt eine Installation anstößt.
+ */
+object Updater {
+    private const val ASSET = "oeffi-monitor.apk"
+    private const val PREFS = "updater"
+    /** Nach einer fehlgeschlagenen/abgelehnten Version so lange warten, bevor sie erneut versucht wird. */
+    private const val RETRY_AFTER_FAILURE_MS = 24 * 60 * 60_000L
+    private const val MAX_APK_BYTES = 50L * 1024 * 1024
+
+    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun currentVersionCode(context: Context): Int =
+        @Suppress("DEPRECATION")
+        context.packageManager.getPackageInfo(context.packageName, 0).versionCode
+
+    fun status(context: Context): String = prefs(context).getString("status", null) ?: "noch nicht geprüft"
+
+    fun setStatus(context: Context, s: String) {
+        val time = java.text.SimpleDateFormat("dd.MM. HH:mm", java.util.Locale.GERMAN).format(java.util.Date())
+        prefs(context).edit().putString("status", "$time: $s").apply()
+    }
+
+    /** Merkt sich eine Version, deren Installation fehlschlug oder abgelehnt wurde. */
+    fun markFailed(context: Context, versionCode: Int) {
+        prefs(context).edit()
+            .putInt("failedCode", versionCode)
+            .putLong("failedAt", System.currentTimeMillis())
+            .apply()
+    }
+
+    private fun recentlyFailed(context: Context, versionCode: Int): Boolean {
+        val p = prefs(context)
+        return p.getInt("failedCode", -1) == versionCode &&
+            System.currentTimeMillis() - p.getLong("failedAt", 0L) < RETRY_AFTER_FAILURE_MS
+    }
+
+    private fun isDeviceOwner(context: Context): Boolean =
+        (context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager)
+            .isDeviceOwnerApp(context.packageName)
+
+    private fun open(url: String): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "OeffiMonitor-Updater")
+        }
+
+    @Suppress("DEPRECATION")
+    private fun signatures(info: PackageInfo?): Set<String>? =
+        info?.signatures?.map { it.toCharsString() }?.toSet()?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Läuft im Hintergrund-Thread.
+     * @param interactive manuell aus den Einstellungen ausgelöst (ignoriert die Wartezeit nach Fehlern)
+     * @param allowPrompt false, wenn Android keinen Bestätigungsdialog zeigen kann (Bildschirm angeheftet)
+     */
+    fun checkAndInstall(context: Context, interactive: Boolean, allowPrompt: Boolean) {
+        val ctx = context.applicationContext
+        val file = File(ctx.cacheDir, "update.apk")
+        try {
+            val conn = open("https://api.github.com/repos/${BuildConfig.UPDATE_REPO}/releases/latest")
+            conn.setRequestProperty("Accept", "application/vnd.github+json")
+            val json = try {
+                val code = conn.responseCode
+                if (code != 200) {
+                    setStatus(ctx, "Prüfung fehlgeschlagen (HTTP $code)")
+                    return
+                }
+                JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            } finally {
+                conn.disconnect()
+            }
+
+            val tag = json.optString("tag_name")
+            val remote = Regex("(\\d+)$").find(tag)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val current = currentVersionCode(ctx)
+            if (remote <= current) {
+                setStatus(ctx, "aktuell (installiert v1.0.$current, neuestes Release $tag)")
+                return
+            }
+            if (!interactive && recentlyFailed(ctx, remote)) {
+                // Status nicht überschreiben: dort steht der Grund des Fehlschlags
+                return
+            }
+            val owner = isDeviceOwner(ctx)
+            if (!owner && !allowPrompt) {
+                setStatus(ctx, "$tag verfügbar. Bildschirm ist angeheftet, daher bitte in den Einstellungen „Jetzt nach Update suchen“ drücken.")
+                return
+            }
+
+            var url: String? = null
+            var size = -1L
+            json.optJSONArray("assets")?.let { assets ->
+                for (i in 0 until assets.length()) {
+                    val a = assets.getJSONObject(i)
+                    if (a.optString("name") == ASSET) {
+                        url = a.optString("browser_download_url")
+                        size = a.optLong("size", -1L)
+                    }
+                }
+            }
+            val downloadUrl = url
+            if (downloadUrl.isNullOrEmpty() || !downloadUrl.startsWith("https://")) {
+                setStatus(ctx, "$tag hat keine $ASSET")
+                return
+            }
+            if (size > MAX_APK_BYTES) {
+                setStatus(ctx, "$tag: APK unplausibel groß, übersprungen")
+                markFailed(ctx, remote)
+                return
+            }
+
+            setStatus(ctx, "lade $tag …")
+            val dl = open(downloadUrl)
+            try {
+                if (dl.responseCode != 200) {
+                    setStatus(ctx, "Download fehlgeschlagen (HTTP ${dl.responseCode})")
+                    return
+                }
+                dl.inputStream.use { input -> file.outputStream().use { input.copyTo(it) } }
+            } finally {
+                dl.disconnect()
+            }
+            if (size > 0 && file.length() != size) {
+                setStatus(ctx, "$tag: Download unvollständig (${file.length()} von $size Bytes)")
+                return
+            }
+
+            // Eigene Prüfung vor der Installation: Paket, Version, Signatur
+            val pm = ctx.packageManager
+            @Suppress("DEPRECATION")
+            val archive = pm.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNATURES)
+            @Suppress("DEPRECATION")
+            val installed = pm.getPackageInfo(ctx.packageName, PackageManager.GET_SIGNATURES)
+            @Suppress("DEPRECATION")
+            val archiveCode = archive?.versionCode ?: -1
+            if (archive == null || archive.packageName != ctx.packageName || archiveCode <= current) {
+                setStatus(ctx, "$tag: APK ungültig (Paket/Version), übersprungen")
+                markFailed(ctx, remote)
+                return
+            }
+            val archiveSigs = signatures(archive)
+            if (archiveSigs != null && archiveSigs != signatures(installed)) {
+                setStatus(ctx, "$tag: falsche Signatur, übersprungen. Neu-Installation per ADB nötig.")
+                markFailed(ctx, remote)
+                return
+            }
+
+            install(ctx, file, tag, archiveCode)
+        } catch (e: Exception) {
+            setStatus(ctx, "Fehler: ${e.javaClass.simpleName} ${e.message ?: ""}".take(160))
+        } finally {
+            file.delete()
+        }
+    }
+
+    private fun install(ctx: Context, file: File, tag: String, versionCode: Int) {
+        val installer = ctx.packageManager.packageInstaller
+        // Liegen gebliebene eigene Sitzungen (z. B. nie bestätigte) aufräumen,
+        // sonst erreicht ein Dauerbetrieb irgendwann das Sitzungs-Limit.
+        for (old in installer.mySessions) {
+            try { installer.abandonSession(old.sessionId) } catch (_: Exception) {}
+        }
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(ctx.packageName)
+        params.setSize(file.length())
+        val sessionId = installer.createSession(params)
+        try {
+            installer.openSession(sessionId).use { session ->
+                session.openWrite("oeffi-monitor.apk", 0, file.length()).use { out ->
+                    file.inputStream().use { it.copyTo(out) }
+                    session.fsync(out)
+                }
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                val pi = PendingIntent.getBroadcast(
+                    ctx, sessionId,
+                    Intent(ctx, UpdateResultReceiver::class.java)
+                        .putExtra("tag", tag)
+                        .putExtra("versionCode", versionCode),
+                    flags,
+                )
+                setStatus(ctx, "installiere $tag …")
+                session.commit(pi.intentSender)
+            }
+        } catch (e: Exception) {
+            try { installer.abandonSession(sessionId) } catch (_: Exception) {}
+            throw e
+        }
+    }
+}
+
+/** Ergebnis der Installation. Ohne Device Owner muss am Tablet einmal bestätigt werden. */
+class UpdateResultReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val tag = intent.getStringExtra("tag") ?: ""
+        val versionCode = intent.getIntExtra("versionCode", -1)
+        when (val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                Updater.setStatus(context, "$tag wartet auf Bestätigung am Tablet")
+                @Suppress("DEPRECATION")
+                val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                if (confirm != null) {
+                    try {
+                        context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (e: Exception) {
+                        Updater.setStatus(context, "$tag: Bestätigungsdialog konnte nicht geöffnet werden")
+                        Updater.markFailed(context, versionCode)
+                    }
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> Updater.setStatus(context, "$tag installiert")
+            else -> {
+                // Abgelehnt, Signaturkonflikt, zu wenig Speicher, …: 24 h nicht erneut versuchen
+                Updater.markFailed(context, versionCode)
+                val hint = if (status == PackageInstaller.STATUS_FAILURE_BLOCKED)
+                    " (am Tablet „Unbekannte Quellen“ erlauben oder Kiosk-Modus einrichten)" else ""
+                Updater.setStatus(
+                    context,
+                    "$tag nicht installiert (Status $status): " +
+                        (intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "") + hint,
+                )
+            }
+        }
+    }
+}

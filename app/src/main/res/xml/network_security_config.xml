@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 7 kennt einige neuere Stammzertifikate (z. B. Let's Encrypt ISRG Root X1) nicht.
+     Daher werden sie hier zusätzlich zu den Systemzertifikaten mitgeliefert
+     (Wiener Linien, GitHub-API und GitHub-Downloads für das Selbst-Update). -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="@raw/ca_certum_trusted_network_ca_2" />
+            <certificates src="@raw/ca_digicert_global_root_g2" />
+            <certificates src="@raw/ca_digicert_global_root_g3" />
+            <certificates src="@raw/ca_globalsign_root_r46" />
+            <certificates src="@raw/ca_gts_root_r1" />
+            <certificates src="@raw/ca_gts_root_r3" />
+            <certificates src="@raw/ca_gts_root_r4" />
+            <certificates src="@raw/ca_isrg_root_x1" />
+            <certificates src="@raw/ca_isrg_root_x2" />
+            <certificates src="@raw/ca_sectigo_public_server_authentication_root_e46" />
+            <certificates src="@raw/ca_sectigo_public_server_authentication_root_r46" />
+            <certificates src="@raw/ca_ssl_com_root_certification_authority_rsa" />
+            <certificates src="@raw/ca_usertrust_ecc_certification_authority" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

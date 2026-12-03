@@ -1,0 +1,75 @@
+@echo off
+rem Oeffi Monitor auf das Tablet installieren (Windows, ohne Root).
+rem Diese Datei zusammen mit oeffi-monitor.apk in den Ordner "platform-tools" legen
+rem (dort liegt adb.exe) und doppelklicken. Tablet per USB verbinden, USB-Debugging an.
+setlocal
+cd /d "%~dp0"
+set "ADB=adb"
+if exist "%~dp0adb.exe" set "ADB=%~dp0adb.exe"
+if exist "%~dp0platform-tools\adb.exe" set "ADB=%~dp0platform-tools\adb.exe"
+
+if not exist "%~dp0oeffi-monitor.apk" (
+  echo FEHLER: oeffi-monitor.apk liegt nicht im selben Ordner wie diese Datei.
+  pause
+  exit /b 1
+)
+
+echo Verbundene Geraete:
+"%ADB%" devices
+echo (Falls dort "unauthorized" steht: am Tablet "USB-Debugging zulassen" bestaetigen.)
+echo.
+
+echo Installiere App ...
+"%ADB%" install -r "%~dp0oeffi-monitor.apk"
+if errorlevel 1 (
+  echo Installation fehlgeschlagen.
+  pause
+  exit /b 1
+)
+
+echo Bildschirm bleibt am Ladegeraet dauerhaft an ...
+"%ADB%" shell settings put global stay_on_while_plugged_in 7
+
+echo.
+echo Haltestellen: RBL-Nummern eingeben, mit Komma getrennt (z. B. 1234,5678).
+echo Leer lassen, wenn sie schon eingestellt sind oder spaeter am Tablet
+echo (lange auf die Uhrzeit druecken).
+set "RBLS="
+set /p RBLS=RBL-Nummern: 
+if defined RBLS set "RBLS=%RBLS: =%"
+
+echo Starte App ...
+if defined RBLS (
+  "%ADB%" shell am start -n at.oeffimonitor/.MainActivity --es rbls "%RBLS%"
+) else (
+  "%ADB%" shell am start -n at.oeffimonitor/.MainActivity
+)
+
+echo.
+echo Kiosk-Modus: Die App wird Device Owner. Vorher muessen ALLE Konten
+echo (Google, Hersteller-Konto) am Tablet entfernt sein. Nur einmal noetig.
+echo Damit installiert sie auch ihre Updates selbst, ohne Rueckfrage.
+set /p KIOSK=Kiosk-Modus jetzt einrichten? [j/N] 
+if /i not "%KIOSK%"=="j" goto nokiosk
+"%ADB%" shell dpm set-device-owner at.oeffimonitor/.AdminReceiver
+if errorlevel 1 (
+  echo.
+  echo FEHLER: Kiosk-Modus wurde NICHT eingerichtet.
+  echo Meist sind noch Konten am Tablet angemeldet: Einstellungen - Konten -
+  echo alle entfernen, dann install.bat erneut starten.
+  pause
+  exit /b 1
+)
+"%ADB%" shell am start -n at.oeffimonitor/.MainActivity
+echo Kiosk-Modus ist eingerichtet.
+goto done
+
+:nokiosk
+rem Ohne Device Owner braucht das Selbst-Update "Unbekannte Quellen" (Android 7).
+"%ADB%" shell settings put secure install_non_market_apps 1
+echo Ohne Kiosk-Modus: Updates muessen am Tablet einmal bestaetigt werden.
+
+:done
+echo.
+echo Fertig.
+pause
