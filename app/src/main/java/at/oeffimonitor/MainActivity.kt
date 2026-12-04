@@ -72,6 +72,7 @@ class MainActivity : Activity() {
     private lateinit var weatherTemp: TextView
     private lateinit var weatherOutlook: TextView
     private lateinit var nightOverlay: View
+    private lateinit var batteryView: TextView
 
     @Volatile private var weather: WeatherNow? = null
     @Volatile private var weatherLoading = false
@@ -267,6 +268,7 @@ class MainActivity : Activity() {
         if (tick % 5 == 0) {
             render()
             applyNightMode()
+            renderBattery()
         }
         tick++
     }
@@ -424,8 +426,13 @@ class MainActivity : Activity() {
         }
         root.addView(infoView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8f) })
 
+        // Fußzeile: Quelle/Stand links, Akku rechts
+        val footer = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         footerView = text(12f, textDim).apply { maxLines = 1 }
-        root.addView(footerView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4f) })
+        batteryView = text(13f, textDim).apply { gravity = Gravity.END }
+        footer.addView(footerView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        footer.addView(batteryView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(12f) })
+        root.addView(footer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4f) })
 
         // Nachtmodus: schwarze Fläche über allem. Antippen zeigt die Anzeige für 2 Minuten.
         val container = FrameLayout(this)
@@ -693,6 +700,46 @@ class MainActivity : Activity() {
         }
         // Aus dem Nachtmodus zurück: sofort frische Daten
         if (wasDark && !dark) { lastSignature = ""; refresh() }
+    }
+
+    /**
+     * Akkustand rechts unten: Prozent, ob Strom anliegt und seit wann (hilft beim Einstellen
+     * einer Zeitschaltuhr), Warnung bei niedrigem Stand oder hoher Akkutemperatur.
+     */
+    private fun renderBattery() {
+        val b = try {
+            registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        } catch (_: Exception) { null } ?: return
+        val level = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+        val scale = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100).takeIf { it > 0 } ?: 100
+        if (level < 0) return
+        val pct = level * 100 / scale
+        val plugged = b.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0
+        val full = b.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) == android.os.BatteryManager.BATTERY_STATUS_FULL
+        val tempC = b.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+            .takeIf { it != Int.MIN_VALUE }?.let { it / 10.0 }
+
+        // Zeitpunkt des letzten Wechsels Strom an/aus merken (übersteht App-Neustarts)
+        val prefs = getSharedPreferences("battery", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        if (!prefs.contains("plugged") || prefs.getBoolean("plugged", false) != plugged) {
+            prefs.edit().putBoolean("plugged", plugged).putLong("since", now).apply()
+        }
+        val since = prefs.getLong("since", now)
+        val sinceText = if (now - since > 60_000L) " seit " + timeFmt.format(Date(since)) else ""
+
+        val state = when {
+            plugged && full -> "voll, Strom$sinceText"
+            plugged -> "lädt$sinceText"
+            else -> "ohne Strom$sinceText"
+        }
+        val hot = tempC != null && tempC >= 40.0
+        val warn = when {
+            hot -> String.format(Locale.GERMAN, "  ·  Akku heiß: %.0f °C", tempC)
+            else -> ""
+        }
+        batteryView.text = (if (plugged) "⚡ " else "") + "Akku $pct % ($state)$warn"
+        batteryView.setTextColor(if (hot || (!plugged && pct <= 20)) amber else textDim)
     }
 
     /** Antippen im Nachtmodus: 2 Minuten normal anzeigen. */

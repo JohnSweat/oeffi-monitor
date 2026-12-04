@@ -116,6 +116,9 @@ Klappt `dpm set-device-owner` nicht (Meldung „already some accounts“ oder
   z. B. „15:35 +3 15:38“.
 - Störungen der angezeigten Linien erscheinen als orange Leiste unten,
   gemeldeter Stau steht direkt in der Tafel.
+- Rechts unten: Akkustand, ob Strom anliegt und seit wann („lädt seit 14:00“,
+  „ohne Strom seit 22:00“), praktisch zum Einstellen einer Zeitschaltuhr.
+  Orange bei unter 20 % ohne Strom oder Akkutemperatur ab 40 °C.
 - Stürzt die App mehrmals hintereinander ab, zeigt sie die Fehlermeldung und
   sucht sofort und alle 5 Minuten nach einer reparierten Version.
 
