@@ -15,7 +15,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
 import android.text.InputType
+import android.text.SpannableString
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -24,6 +31,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -89,8 +97,56 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Nach wiederholten Abstürzen: nur Fehlermeldung zeigen und nach einem reparierten Update suchen. */
+    private var safeMode = false
+
+    private fun installCrashRecorder() {
+        val prefs = getSharedPreferences("crash", Context.MODE_PRIVATE)
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            try {
+                val now = System.currentTimeMillis()
+                val recent = now - prefs.getLong("at", 0L) < 5 * 60_000L
+                prefs.edit()
+                    .putLong("at", now)
+                    .putInt("count", if (recent) prefs.getInt("count", 0) + 1 else 1)
+                    .putString("msg", (e.javaClass.simpleName + ": " + (e.message ?: "")).take(200))
+                    .commit()
+            } catch (_: Throwable) {}
+            previous?.uncaughtException(thread, e)
+        }
+        // Mehrfach kurz hintereinander abgestürzt: Absicherung, damit ein fehlerhaftes Update
+        // das Tablet nicht dauerhaft lahmlegt. Das Selbst-Update läuft dann sofort und alle 5 Minuten.
+        safeMode = prefs.getInt("count", 0) >= 2 &&
+            System.currentTimeMillis() - prefs.getLong("at", 0L) < 30 * 60_000L
+    }
+
+    private fun startSafeMode() {
+        val msg = getSharedPreferences("crash", Context.MODE_PRIVATE).getString("msg", "") ?: ""
+        val view = TextView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            setTextColor(amber)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            gravity = Gravity.CENTER
+            setPadding(dp(24f), dp(24f), dp(24f), dp(24f))
+        }
+        setContentView(view)
+        val loop = object : Runnable {
+            override fun run() {
+                view.text = "Die Anzeige ist mehrfach abgestürzt.\nEs wird nach einer reparierten Version gesucht …\n\n" +
+                    "Fehler: $msg\n\nUpdate: ${Updater.status(this@MainActivity)}"
+                checkForUpdate(interactive = false)
+                handler.postDelayed(this, 5 * 60_000L)
+            }
+        }
+        handler.post(loop)
+        // Nach 30 Minuten wieder normal versuchen
+        handler.postDelayed({ getSharedPreferences("crash", Context.MODE_PRIVATE).edit().putInt("count", 0).apply(); recreate() }, 30 * 60_000L)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashRecorder()
         settings = Settings(this)
         window.addFlags(
             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
@@ -98,11 +154,17 @@ class MainActivity : Activity() {
                 WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD or
                 WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
         )
+        if (safeMode) {
+            startSafeMode()
+            return
+        }
         setContentView(buildLayout())
         // Nur beim echten Start: Baut Android die Activity neu auf (z. B. Schriftgröße/Sprache
         // geändert), käme sonst das ursprüngliche Start-Intent von install.bat erneut und würde
         // die inzwischen am Tablet geänderten Haltestellen überschreiben.
         if (savedInstanceState == null) applyIntentConfig(intent)
+        // Haltestellenliste vorab laden, damit die Suche später sofort reagiert
+        Thread { try { StopIndex.load(applicationContext) } catch (_: Exception) {} }.start()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -119,8 +181,8 @@ class MainActivity : Activity() {
         val rbls = intent?.getStringExtra("rbls") ?: return
         val parsed = settings.parseInts(rbls)
         if (parsed.isEmpty()) return
-        settings.rbls = parsed
-        intent.getStringExtra("lines")?.let { settings.lines = settings.parseLines(it) }
+        val lines = settings.parseLines(intent.getStringExtra("lines"))
+        settings.selection = LinkedHashMap(parsed.associateWith { lines })
         configGeneration++
         result = null
         lastError = null
@@ -131,6 +193,7 @@ class MainActivity : Activity() {
         super.onResume()
         hideSystemUi()
         applyKiosk()
+        if (safeMode) return
         lastSignature = ""
         handler.removeCallbacks(ticker)
         tick = 0
@@ -174,6 +237,8 @@ class MainActivity : Activity() {
             nextUpdateCheck = android.os.SystemClock.elapsedRealtime() + UPDATE_INTERVAL_MS
             checkForUpdate(interactive = false)
         }
+        // Eine Minute stabil gelaufen: Absturz-Zähler zurücksetzen
+        if (tick == 60) getSharedPreferences("crash", Context.MODE_PRIVATE).edit().putInt("count", 0).apply()
         if (tick % 5 == 0) {
             render()
             applyNightDim()
@@ -184,21 +249,20 @@ class MainActivity : Activity() {
     private fun refresh() {
         if (loading || settings.rbls.isEmpty() || executor.isShutdown) return
         loading = true
-        val rbls = settings.rbls
-        val lines = settings.lines
+        val selection = settings.selection
         val generation = configGeneration
         try {
-            executor.execute { fetchInBackground(rbls, lines, generation) }
+            executor.execute { fetchInBackground(selection, generation) }
         } catch (_: RejectedExecutionException) {
             loading = false
         }
     }
 
     /** Läuft im Hintergrund-Thread. */
-    private fun fetchInBackground(rbls: List<Int>, lines: Set<String>, generation: Int) {
+    private fun fetchInBackground(selection: Map<Int, Set<String>>, generation: Int) {
         var outdated = false
         try {
-            val r = WlApi.fetch(rbls, lines)
+            val r = WlApi.fetch(selection.keys.toList()) { rbl, line -> settings.shows(selection, rbl, line) }
             outdated = generation != configGeneration
             if (!outdated) {
                 result = r
@@ -259,17 +323,18 @@ class MainActivity : Activity() {
             setPadding(dp(14f), dp(10f), dp(14f), dp(6f))
         }
 
-        // Kopfzeile: Uhr links, Datum rechts. Langes Drücken öffnet die Einstellungen.
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // Kopfzeile: Uhr links, Wochentag und Datum groß in der Mitte.
+        // Langes Drücken irgendwo auf die Kopfzeile öffnet die Einstellungen.
+        val header = FrameLayout(this).apply {
             isLongClickable = true
             setOnLongClickListener { showSettings(); true }
         }
         clockView = text(44f, textMain, true)
-        dateView = text(20f, textDim).apply { gravity = Gravity.END }
-        header.addView(clockView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        header.addView(dateView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        dateView = text(34f, textMain, true).apply { gravity = Gravity.CENTER }
+        header.addView(clockView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
+        header.addView(dateView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         root.addView(header)
 
         grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -292,6 +357,21 @@ class MainActivity : Activity() {
     private fun minutesUntil(dep: Departure, now: Long): Int {
         val diff = dep.time - now
         return if (diff > -60_000L && diff < 60_000L) 0 else diff.floorDiv(60_000L).toInt()
+    }
+
+    /** Verspätung in ganzen Minuten (Echtzeit gegenüber Fahrplan), 0 wenn pünktlich oder ohne Echtzeit. */
+    private fun delayMinutes(d: Departure): Int =
+        if (!d.realtime) 0 else Math.round((d.time - d.planned) / 60_000.0).toInt()
+
+    /** " +3" in Orange für Verspätungen ab 2 Minuten, " −2" für verfrühte Abfahrten. */
+    private fun delayText(d: Departure): CharSequence {
+        val m = delayMinutes(d)
+        if (m in -1..1) return ""
+        val txt = if (m > 0) " +$m" else " −${-m}"
+        return SpannableString(txt).apply {
+            setSpan(ForegroundColorSpan(if (m > 0) amber else green), 0, txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(StyleSpan(Typeface.BOLD), 0, txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
     }
 
     private fun render() {
@@ -323,7 +403,7 @@ class MainActivity : Activity() {
         val boards = r?.boards.orEmpty()
         val sig = boards.joinToString("|") { b ->
             b.rbl.toString() + b.line + b.towards + b.trafficJam + b.departures.filter { minutesUntil(it, now) >= 0 }
-                .take(3).joinToString(",") { "${minutesUntil(it, now)}${it.realtime}${it.towards}" }
+                .take(3).joinToString(",") { "${minutesUntil(it, now)}${it.realtime}${it.towards}${delayMinutes(it)}" }
         } + (r == null) + stale + (lastError != null)
         if (sig == lastSignature) return
         lastSignature = sig
@@ -331,7 +411,7 @@ class MainActivity : Activity() {
         grid.removeAllViews()
         if (boards.isEmpty()) {
             val msg = when {
-                settings.rbls.isEmpty() -> "Noch keine Haltestellen eingestellt.\nLange auf die Uhrzeit drücken und RBL-Nummern eintragen."
+                settings.rbls.isEmpty() -> "Noch keine Haltestellen ausgewählt.\nLange auf die Kopfzeile drücken und Haltestellen suchen."
                 stale -> "Keine aktuellen Daten seit " + timeFmt.format(Date(fresh!!.fetchedAt + fresh.clockOffset)) +
                     ".\nNeuer Versuch läuft automatisch."
                 r == null && lastError != null -> "Keine Verbindung zu den Wiener Linien.\nNeuer Versuch läuft automatisch."
@@ -417,7 +497,9 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
         })
         big.addView(text(sz(16f), textDim).apply {
-            text = (if (m0 == 0) "" else "min · ") + timeFmt.format(Date(first.time)) + if (!first.realtime) " (Plan)" else ""
+            text = SpannableStringBuilder((if (m0 == 0) "" else "min · ") + timeFmt.format(Date(first.time)))
+                .append(delayText(first))
+                .append(if (!first.realtime) " (Plan)" else "")
             gravity = Gravity.CENTER
         })
         body.addView(big, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -430,8 +512,10 @@ class MainActivity : Activity() {
                 text = "$m min"
             })
             rest.addView(text(sz(14f), textDim).apply {
-                text = timeFmt.format(Date(d.time)) + (if (d.towards != b.towards) "  → ${d.towards}" else "") +
-                    if (!d.realtime) " (Plan)" else ""
+                text = SpannableStringBuilder(timeFmt.format(Date(d.time)))
+                    .append(delayText(d))
+                    .append(if (d.towards != b.towards) "  → ${d.towards}" else "")
+                    .append(if (!d.realtime) " (Plan)" else "")
                 setPadding(0, 0, 0, dp(sz(6f)))
             })
         }
@@ -516,22 +600,46 @@ class MainActivity : Activity() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad / 2, pad, 0) }
         fun label(s: String) = TextView(this).apply { text = s; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setPadding(0, dp(12f), 0, dp(4f)) }
 
-        box.addView(label("Haltestellen"))
-        val rblEdit = EditText(this).apply {
-            setText(settings.rbls.joinToString(", "))
-            inputType = InputType.TYPE_CLASS_TEXT
-            setSingleLine()
+        // Arbeitskopie der Auswahl; gespeichert wird erst mit „Speichern“
+        val work = LinkedHashMap<Int, Set<String>>(settings.selection)
+        box.addView(label("Haltestellen (Reihenfolge = Reihenfolge der Tafeln)"))
+        val selBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(selBox)
+        lateinit var renderSel: () -> Unit
+        renderSel = {
+            selBox.removeAllViews()
+            if (work.isEmpty()) {
+                selBox.addView(TextView(this).apply { text = "Noch keine Haltestelle ausgewählt."; setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f) })
+            }
+            val keys = work.keys.toList()
+            keys.forEachIndexed { index, rbl ->
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                row.addView(TextView(this).apply {
+                    text = selectionLabel(rbl, work[rbl].orEmpty())
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    setPadding(0, dp(4f), dp(8f), dp(4f))
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                if (index > 0) row.addView(Button(this).apply {
+                    text = "↑"
+                    setOnClickListener {
+                        val order = work.keys.toMutableList()
+                        order.removeAt(index); order.add(index - 1, rbl)
+                        val copy = LinkedHashMap(work); work.clear(); order.forEach { work[it] = copy[it].orEmpty() }
+                        renderSel()
+                    }
+                }, LinearLayout.LayoutParams(dp(52f), ViewGroup.LayoutParams.WRAP_CONTENT))
+                row.addView(Button(this).apply {
+                    text = "×"
+                    setOnClickListener { work.remove(rbl); renderSel() }
+                }, LinearLayout.LayoutParams(dp(52f), ViewGroup.LayoutParams.WRAP_CONTENT))
+                selBox.addView(row)
+            }
         }
-        box.addView(label("RBL-Nummern der Haltepunkte, kommagetrennt (eine Nummer je Richtung)"))
-        box.addView(rblEdit)
-
-        box.addView(label("Nur diese Linien zeigen (leer = alle)"))
-        val linesEdit = EditText(this).apply {
-            setText(settings.lines.joinToString(", "))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-            setSingleLine()
-        }
-        box.addView(linesEdit)
+        renderSel()
+        box.addView(Button(this).apply {
+            text = "Haltestelle suchen und hinzufügen …"
+            setOnClickListener { showStopSearch(work) { renderSel() } }
+        })
 
         val dim = CheckBox(this).apply { text = "Nachts dimmen (23 bis 6 Uhr)"; isChecked = settings.nightDim }
         box.addView(dim)
@@ -586,8 +694,7 @@ class MainActivity : Activity() {
             .setTitle("Öffi Monitor – Einstellungen")
             .setView(scroll)
             .setPositiveButton("Speichern") { _, _ ->
-                settings.rbls = settings.parseInts(rblEdit.text.toString())
-                settings.lines = settings.parseLines(linesEdit.text.toString())
+                settings.selection = work
                 settings.nightDim = dim.isChecked
                 val pinChanged = settings.pinScreen != pin.isChecked
                 settings.pinScreen = pin.isChecked
@@ -610,6 +717,115 @@ class MainActivity : Activity() {
         dialog = builder.create()
         dialog.setOnDismissListener { hideSystemUi() }
         dialog.show()
+    }
+
+    /** „Karlsplatz U: U1 → Oberlaa (RBL 4120)“ für die Auswahlliste. */
+    private fun selectionLabel(rbl: Int, lines: Set<String>): String {
+        val info = try { StopIndex.lookup(this, rbl) } catch (_: Exception) { null }
+        if (info == null) {
+            return "RBL $rbl" + if (lines.isEmpty()) " (alle Linien)" else ": " + lines.joinToString(", ")
+        }
+        val (station, platforms) = info
+        val shown = platforms.filter { lines.isEmpty() || it.line.uppercase() in lines }
+        val desc = if (shown.isEmpty()) lines.joinToString(", ") else shown.joinToString(", ") { "${it.line} → ${it.towards}" }
+        return "${station.label}: $desc  (RBL $rbl)"
+    }
+
+    /**
+     * Suchfeld für Haltestellen: fehlertolerant nach Name oder nach RBL-Nummer.
+     * Ein Tipp auf einen Treffer zeigt dessen Linien und Richtungen zum Ankreuzen.
+     */
+    private fun showStopSearch(work: LinkedHashMap<Int, Set<String>>, onChange: () -> Unit) {
+        val pad = dp(16f)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad / 2, pad, 0) }
+        val input = EditText(this).apply {
+            hint = "Name oder RBL-Nummer, z. B. Karlsplatz"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setSingleLine()
+        }
+        box.addView(input)
+        val results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply { addView(results) }
+        box.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(300f)))
+
+        var dialog: AlertDialog? = null
+        fun row(title: String, subtitle: String, onClick: () -> Unit) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8f), 0, dp(8f))
+            isClickable = true
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            addView(TextView(this@MainActivity).apply { text = title; setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f) })
+            if (subtitle.isNotEmpty()) addView(TextView(this@MainActivity).apply {
+                text = subtitle; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); setTextColor(textDim)
+            })
+            setOnClickListener { onClick() }
+        }
+        val search = Runnable {
+            val q = input.text.toString()
+            results.removeAllViews()
+            val found = try { StopIndex.search(this, q) } catch (e: Exception) { emptyList() }
+            for (st in found) {
+                val lines = st.platforms.map { it.line }.distinct().joinToString(", ")
+                results.addView(row(st.label, lines) { showPlatformPicker(st, work) { onChange(); dialog?.dismiss() } })
+            }
+            // RBL-Nummer, die nicht in der Liste steht (z. B. neuer Haltepunkt): direkt übernehmen
+            val num = q.trim().toIntOrNull()
+            if (num != null && num > 0 && found.none { s -> s.platforms.any { it.rbl == num } }) {
+                results.addView(row("RBL $num direkt hinzufügen", "alle Linien an diesem Haltepunkt") {
+                    work[num] = emptySet(); onChange(); dialog?.dismiss()
+                })
+            }
+            if (q.isNotBlank() && results.childCount == 0) {
+                results.addView(TextView(this).apply { text = "Nichts gefunden."; setPadding(0, dp(8f), 0, 0) })
+            }
+            scroll.scrollTo(0, 0)
+        }
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                handler.removeCallbacks(search)
+                handler.postDelayed(search, 200)
+            }
+        })
+
+        dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Haltestelle suchen")
+            .setView(box)
+            .setNegativeButton("Schließen", null)
+            .create()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dialog.setOnDismissListener { handler.removeCallbacks(search); hideSystemUi() }
+        dialog.show()
+        input.requestFocus()
+    }
+
+    /** Linien und Richtungen einer Station zum Ankreuzen. */
+    private fun showPlatformPicker(st: Station, work: LinkedHashMap<Int, Set<String>>, onDone: () -> Unit) {
+        val plats = st.platforms
+        val items = plats.map { "${it.line} → ${it.towards}   (RBL ${it.rbl})" }.toTypedArray()
+        val checked = BooleanArray(plats.size) { i ->
+            val lines = work[plats[i].rbl]
+            lines != null && (lines.isEmpty() || plats[i].line.uppercase() in lines)
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(st.label)
+            .setMultiChoiceItems(items, checked) { _, which, isChecked -> checked[which] = isChecked }
+            .setPositiveButton("Übernehmen") { _, _ ->
+                for ((rbl, group) in plats.indices.groupBy { plats[it].rbl }) {
+                    val chosen = group.filter { checked[it] }.map { plats[it].line.uppercase() }.toSet()
+                    val before = work[rbl]
+                    // Linien dieses Haltepunkts, die nicht zu dieser Station gehören, bleiben erhalten
+                    val others = before.orEmpty() - group.map { plats[it].line.uppercase() }.toSet()
+                    when {
+                        chosen.isEmpty() && others.isEmpty() -> work.remove(rbl)
+                        else -> work[rbl] = chosen + others
+                    }
+                }
+                onDone()
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
     }
 
     private fun removeDeviceOwner() {

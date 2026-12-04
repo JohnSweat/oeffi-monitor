@@ -19,6 +19,10 @@ class AdminReceiver : DeviceAdminReceiver() {
 /** Startet den Monitor nach einem Neustart des Tablets bzw. nach einem App-Update. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            // Neue Version: Absturz-Zähler zurücksetzen, damit sie nicht im Sicherheitsmodus startet
+            context.getSharedPreferences("crash", Context.MODE_PRIVATE).edit().putInt("count", 0).commit()
+        }
         val start = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(start)

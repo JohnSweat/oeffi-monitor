@@ -50,7 +50,7 @@ object WlApi {
         return try { fmt.parse(s)?.time } catch (e: Exception) { null }
     }
 
-    fun fetch(rbls: List<Int>, lineFilter: Set<String>): MonitorResult {
+    fun fetch(rbls: List<Int>, show: (rbl: Int, line: String) -> Boolean): MonitorResult {
         val query = buildString {
             rbls.forEach { append("stopId=").append(it).append('&') }
             append("activateTrafficInfo=stoerungkurz&activateTrafficInfo=stoerunglang")
@@ -67,10 +67,10 @@ object WlApi {
         } finally {
             conn.disconnect()
         }
-        return parse(body, rbls, lineFilter)
+        return parse(body, rbls, show)
     }
 
-    fun parse(body: String, rbls: List<Int>, lineFilter: Set<String>): MonitorResult {
+    fun parse(body: String, rbls: List<Int>, show: (rbl: Int, line: String) -> Boolean): MonitorResult {
         val now = System.currentTimeMillis()
         val root = JSONObject(body)
         val message = root.optJSONObject("message")
@@ -95,7 +95,7 @@ object WlApi {
             for (j in 0 until lines.length()) {
                 val ln = lines.getJSONObject(j)
                 val name = ln.optString("name")
-                if (lineFilter.isNotEmpty() && name.uppercase() !in lineFilter) continue
+                if (!show(rbl, name)) continue
                 val towards = cleanTowards(ln.optString("towards"))
                 val deps = mutableListOf<Departure>()
                 val depArr = ln.optJSONObject("departures")?.optJSONArray("departure") ?: JSONArray()

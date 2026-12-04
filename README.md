@@ -9,16 +9,19 @@ Ersteinrichtung gebraucht.
 ## Haltestellen einstellen
 
 Im Code sind keine Haltestellen hinterlegt. Sie werden einmal am Tablet
-eingetragen und bleiben bei Updates erhalten:
+ausgewählt und nur dort gespeichert, Updates behalten sie:
 
-- **lange auf die Uhrzeit drücken** → Einstellungen → RBL-Nummern eintragen, oder
-- bei der Installation in `install.bat` eingeben, oder per ADB:
-  `adb shell am start -n at.oeffimonitor/.MainActivity --es rbls "1234,5678"`
+**Lange auf die Kopfzeile (Uhr/Datum) drücken** → Einstellungen →
+„Haltestelle suchen und hinzufügen“. Die Suche verzeiht Tippfehler
+(„stefansplaz“, „karlsplaz“, „schwedenpl“) und findet auch RBL-Nummern.
+Nach einem Tipp auf die Station kreuzt man die gewünschten Linien und
+Richtungen an. Die Reihenfolge der Tafeln lässt sich mit ↑ ändern.
 
-RBL-Nummern stehen in der
-[Haltepunkte-Liste](https://www.wienerlinien.at/ogd_realtime/doku/ogd/wienerlinien-ogd-haltepunkte.csv)
-der Wiener Linien (Spalte `StopID`). Eine Haltestelle hat meist eine Nummer je
-Fahrtrichtung. Optional lässt sich die Anzeige auf bestimmte Linien beschränken.
+Die Liste aller Haltestellen (`app/src/main/assets/stops.tsv`) erzeugt
+`tools/gen_stops.py` bei jedem Build aus den offenen Daten der Wiener Linien.
+
+Alternativ per ADB (z. B. bei der Installation über `install.bat`):
+`adb shell am start -n at.oeffimonitor/.MainActivity --es rbls "1234,5678"`
 
 Datenquelle: Wiener Linien, Echtzeitdaten über data.gv.at, Lizenz CC BY 4.0.
 
@@ -104,6 +107,16 @@ Klappt `dpm set-device-owner` nicht (Meldung „already some accounts“ oder
 2. In der App lange auf die Uhrzeit drücken → „Bildschirm anheften“ anhaken.
 3. Beim Druck auf die Home-Taste „Öffi Monitor“ als Startbildschirm wählen
    („Immer“), damit sie nach einem Neustart wieder startet.
+
+## Anzeige
+
+- Pro Linie und Richtung eine Tafel mit der nächsten Abfahrt groß und zwei
+  weiteren daneben. Grüne Minuten = Echtzeit, „(Plan)“ = nur Fahrplan.
+- Verspätungen stehen orange neben der Uhrzeit (z. B. „19:12 +3“), ab 2 Minuten.
+- Störungen der angezeigten Linien erscheinen als orange Leiste unten,
+  gemeldeter Stau steht direkt in der Tafel.
+- Stürzt die App mehrmals hintereinander ab, zeigt sie die Fehlermeldung und
+  sucht sofort und alle 5 Minuten nach einer reparierten Version.
 
 ## Nachtmodus
 

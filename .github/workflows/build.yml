@@ -69,6 +69,11 @@ jobs:
             -in "$ENC" -out "$RUNNER_TEMP/release.jks" -pass env:SIGNING_PASSWORD
           echo "SIGNING_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
 
+      # Haltestellenliste für die Suche in der App frisch von den Wiener Linien holen.
+      # Klappt das nicht, bleibt die im Repo gespeicherte Liste.
+      - name: Haltestellenliste aktualisieren
+        run: python3 tools/gen_stops.py || echo "::warning::Haltestellenliste nicht aktualisiert, nehme die gespeicherte."
+
       - name: Versionsnummer festlegen
         run: echo "VERSION_CODE=$(( ${{ github.run_number }} + VERSION_OFFSET ))" >> "$GITHUB_ENV"
 
