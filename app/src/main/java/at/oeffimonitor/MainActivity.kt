@@ -367,6 +367,21 @@ class MainActivity : Activity() {
         if (!d.realtime) 0 else Math.round((d.time - d.planned) / 60_000.0).toInt()
 
     /** " +3" in Orange für Verspätungen ab 2 Minuten, " −2" für verfrühte Abfahrten. */
+    /**
+     * Abfahrtszeit. Pünktlich: „15:35“. Verspätet: Plan, Verspätung, neue Zeit, z. B. „15:35 +3 15:38“.
+     */
+    private fun timeText(d: Departure): CharSequence {
+        val delay = delayText(d)
+        if (delay.isEmpty()) return timeFmt.format(Date(d.time))
+        val newTime = " " + timeFmt.format(Date(d.time))
+        return SpannableStringBuilder(timeFmt.format(Date(d.planned)))
+            .append(delay)
+            .append(SpannableString(newTime).apply {
+                setSpan(ForegroundColorSpan(textMain), 0, newTime.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(StyleSpan(Typeface.BOLD), 0, newTime.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            })
+    }
+
     private fun delayText(d: Departure): CharSequence {
         val m = delayMinutes(d)
         if (m in -1..1) return ""
@@ -500,8 +515,8 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
         })
         big.addView(text(sz(16f), textDim).apply {
-            text = SpannableStringBuilder((if (m0 == 0) "" else "min · ") + timeFmt.format(Date(first.time)))
-                .append(delayText(first))
+            text = SpannableStringBuilder(if (m0 == 0) "" else "min · ")
+                .append(timeText(first))
                 .append(if (!first.realtime) " (Plan)" else "")
             gravity = Gravity.CENTER
         })
@@ -515,8 +530,7 @@ class MainActivity : Activity() {
                 text = "$m min"
             })
             rest.addView(text(sz(14f), textDim).apply {
-                text = SpannableStringBuilder(timeFmt.format(Date(d.time)))
-                    .append(delayText(d))
+                text = SpannableStringBuilder(timeText(d))
                     .append(if (d.towards != b.towards) "  → ${d.towards}" else "")
                     .append(if (!d.realtime) " (Plan)" else "")
                 setPadding(0, 0, 0, dp(sz(6f)))

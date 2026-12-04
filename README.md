@@ -112,7 +112,8 @@ Klappt `dpm set-device-owner` nicht (Meldung „already some accounts“ oder
 
 - Pro Linie und Richtung eine Tafel mit der nächsten Abfahrt groß und zwei
   weiteren daneben. Grüne Minuten = Echtzeit, „(Plan)“ = nur Fahrplan.
-- Verspätungen stehen orange neben der Uhrzeit (z. B. „19:12 +3“), ab 2 Minuten.
+- Verspätungen ab 2 Minuten: Planzeit, Verspätung in Orange und neue Zeit,
+  z. B. „15:35 +3 15:38“.
 - Störungen der angezeigten Linien erscheinen als orange Leiste unten,
   gemeldeter Stau steht direkt in der Tafel.
 - Stürzt die App mehrmals hintereinander ab, zeigt sie die Fehlermeldung und
