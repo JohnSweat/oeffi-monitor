@@ -3,6 +3,7 @@ package at.oeffimonitor
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.AlertDialog
+import android.app.Dialog
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
@@ -28,6 +29,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -736,27 +739,56 @@ class MainActivity : Activity() {
      * Ein Tipp auf einen Treffer zeigt dessen Linien und Richtungen zum Ankreuzen.
      */
     private fun showStopSearch(work: LinkedHashMap<Int, Set<String>>, onChange: () -> Unit) {
+        // Eigenes Vollbild-Fenster statt kleinem Dialog: Suchfeld oben, Treffer direkt darunter.
+        // Das Fenster schrumpft, wenn die Tastatur aufgeht (adjustResize), damit die Treffer
+        // sichtbar bleiben. Im Querformat würde die Tastatur sonst ihren Vollbild-Eingabemodus
+        // öffnen und alles verdecken (daher NO_EXTRACT_UI / NO_FULLSCREEN).
         val pad = dp(16f)
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad / 2, pad, 0) }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#202020"))
+            setPadding(pad, dp(8f), pad, 0)
+        }
+        var dialog: Dialog? = null
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(TextView(this).apply {
+            text = "Haltestelle suchen"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextColor(textMain)
+            typeface = Typeface.DEFAULT_BOLD
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(Button(this).apply { text = "Schließen"; setOnClickListener { dialog?.dismiss() } })
+        box.addView(top)
         val input = EditText(this).apply {
             hint = "Name oder RBL-Nummer, z. B. Karlsplatz"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_SEARCH
             setSingleLine()
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextColor(textMain)
+            setHintTextColor(textDim)
         }
         box.addView(input)
+        box.addView(TextView(this).apply {
+            text = "Tippe auf eine Station, um Linien und Richtungen auszuwählen."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(textDim)
+        })
         val results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(this).apply { addView(results) }
-        box.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(300f)))
+        box.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        var dialog: AlertDialog? = null
         fun row(title: String, subtitle: String, onClick: () -> Unit) = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(8f), 0, dp(8f))
+            setPadding(0, dp(7f), 0, dp(7f))
             isClickable = true
             setBackgroundResource(android.R.drawable.list_selector_background)
-            addView(TextView(this@MainActivity).apply { text = title; setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f) })
+            addView(TextView(this@MainActivity).apply {
+                text = title; setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f); setTextColor(textMain)
+            })
             if (subtitle.isNotEmpty()) addView(TextView(this@MainActivity).apply {
                 text = subtitle; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); setTextColor(textDim)
+                maxLines = 1
             })
             setOnClickListener { onClick() }
         }
@@ -789,12 +821,19 @@ class MainActivity : Activity() {
             }
         })
 
-        dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("Haltestelle suchen")
-            .setView(box)
-            .setNegativeButton("Schließen", null)
-            .create()
-        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        // „Suchen“ auf der Tastatur: Tastatur schließen, damit die ganze Trefferliste sichtbar ist
+        input.setOnEditorActionListener { v, _, _ ->
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(v.windowToken, 0)
+            true
+        }
+
+        // Kein Vollbild-Theme: bei Vollbild-Fenstern ignoriert Android adjustResize.
+        dialog = Dialog(this, android.R.style.Theme_Material_NoActionBar)
+        dialog.setContentView(box)
+        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        dialog.window?.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+        )
         dialog.setOnDismissListener { handler.removeCallbacks(search); hideSystemUi() }
         dialog.show()
         input.requestFocus()
