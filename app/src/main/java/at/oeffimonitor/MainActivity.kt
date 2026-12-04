@@ -451,8 +451,12 @@ class MainActivity : Activity() {
     }
 
     /** Verspätung in ganzen Minuten (Echtzeit gegenüber Fahrplan), 0 wenn pünktlich oder ohne Echtzeit. */
-    private fun delayMinutes(d: Departure): Int =
-        if (!d.realtime) 0 else Math.round((d.time - d.planned) / 60_000.0).toInt()
+    private fun delayMinutes(d: Departure): Int {
+        if (!d.realtime) return 0
+        // Aus den angezeigten Uhrzeiten (auf volle Minuten abgeschnitten) rechnen, damit
+        // „15:35 +1 15:36“ stimmt und nicht aus Sekunden gerundet „+2“ daneben steht.
+        return (d.time.floorDiv(60_000L) - d.planned.floorDiv(60_000L)).toInt()
+    }
 
     /** " +3" in Orange für Verspätungen ab 2 Minuten, " −2" für verfrühte Abfahrten. */
     /**
