@@ -36,6 +36,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.NumberPicker
 import android.widget.ScrollView
 import android.widget.TextView
 import java.text.SimpleDateFormat
@@ -68,6 +69,16 @@ class MainActivity : Activity() {
     private lateinit var grid: LinearLayout
     private lateinit var infoView: TextView
     private lateinit var footerView: TextView
+    private lateinit var weatherTemp: TextView
+    private lateinit var weatherOutlook: TextView
+    private lateinit var nightOverlay: View
+
+    @Volatile private var weather: WeatherNow? = null
+    @Volatile private var weatherLoading = false
+    private var nextWeatherAt = 0L
+    /** Nach Antippen im Nachtmodus bis zu diesem Zeitpunkt (elapsedRealtime) hell. */
+    private var wakeUntil = 0L
+    private var isDark = false
 
     @Volatile private var result: MonitorResult? = null
     @Volatile private var lastError: String? = null
@@ -222,6 +233,15 @@ class MainActivity : Activity() {
         if (hasFocus) hideSystemUi()
     }
 
+    /** Im Nachtmodus weckt jede Berührung die Anzeige (auch im nur gedimmten Modus). */
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (isDark && ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+            wakeUp()
+            return true
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     @Deprecated("Kiosk: Zurück-Taste ignorieren")
     override fun onBackPressed() {
         // Im Kiosk-Betrieb nichts tun.
@@ -234,7 +254,9 @@ class MainActivity : Activity() {
         clockView.text = timeFmt.format(Date(now))
         dateView.text = dateFmt.format(Date(now))
 
-        if (tick % Settings.REFRESH_SECONDS == 0) refresh()
+        // Im Nachtmodus (Zeitfenster) keine Abfragen: spart Daten und schont die API
+        if (tick % Settings.REFRESH_SECONDS == 0 && !(isDark && nightWindowNow())) refresh()
+        if (android.os.SystemClock.elapsedRealtime() >= nextWeatherAt) refreshWeather()
         // Selbst-Update: 2 Minuten nach dem Start, danach stündlich
         if (android.os.SystemClock.elapsedRealtime() >= nextUpdateCheck) {
             nextUpdateCheck = android.os.SystemClock.elapsedRealtime() + UPDATE_INTERVAL_MS
@@ -244,7 +266,7 @@ class MainActivity : Activity() {
         if (tick == 60) getSharedPreferences("crash", Context.MODE_PRIVATE).edit().putInt("count", 0).apply()
         if (tick % 5 == 0) {
             render()
-            applyNightDim()
+            applyNightMode()
         }
         tick++
     }
@@ -259,6 +281,49 @@ class MainActivity : Activity() {
         } catch (_: RejectedExecutionException) {
             loading = false
         }
+    }
+
+    /**
+     * Wetter alle 15 Minuten. Standort = Mittelpunkt der gewählten Haltestellen (aus der
+     * Haltestellenliste), gerundet auf etwa 1 km. Kein Standort, kein Wetter.
+     */
+    private fun refreshWeather() {
+        nextWeatherAt = android.os.SystemClock.elapsedRealtime() + 15 * 60_000L
+        if (!settings.weatherEnabled) { weather = null; renderWeather(); return }
+        if (weatherLoading || executor.isShutdown) return
+        val rbls = settings.rbls
+        weatherLoading = true
+        try {
+            executor.execute {
+                try {
+                    val coords = rbls.mapNotNull { StopIndex.lookup(applicationContext, it)?.first }
+                        .mapNotNull { st -> if (st.lat != null && st.lon != null) st.lat to st.lon else null }
+                    if (coords.isNotEmpty()) {
+                        weather = WeatherApi.fetch(coords.map { it.first }.average(), coords.map { it.second }.average())
+                    }
+                } catch (_: Exception) {
+                    // Wetter ist Beiwerk: bei Fehlern in 5 Minuten erneut, ältere Daten bleiben bis 2 h stehen
+                    nextWeatherAt = android.os.SystemClock.elapsedRealtime() + 5 * 60_000L
+                } finally {
+                    weatherLoading = false
+                    handler.post { renderWeather() }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            weatherLoading = false
+        }
+    }
+
+    private fun renderWeather() {
+        val w = weather?.takeIf { settings.weatherEnabled && System.currentTimeMillis() - it.fetchedAt < 2 * 60 * 60_000L }
+        if (w == null) {
+            weatherTemp.text = ""
+            weatherOutlook.text = ""
+            return
+        }
+        weatherTemp.text = String.format(Locale.GERMAN, "%.0f°", w.temperature) + if (w.description.isNotEmpty()) " " + w.description else ""
+        weatherOutlook.text = w.outlook
+        weatherOutlook.setTextColor(if (w.wetSoon) amber else textDim)
     }
 
     /** Läuft im Hintergrund-Thread. */
@@ -333,11 +398,19 @@ class MainActivity : Activity() {
             setOnLongClickListener { showSettings(); true }
         }
         clockView = text(44f, textMain, true)
-        dateView = text(34f, textMain, true).apply { gravity = Gravity.CENTER }
+        dateView = text(30f, textMain, true).apply { gravity = Gravity.CENTER }
         header.addView(clockView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
         header.addView(dateView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        // Wetter rechts
+        val weatherBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
+        weatherTemp = text(24f, textMain, true).apply { gravity = Gravity.END }
+        weatherOutlook = text(15f, textDim).apply { gravity = Gravity.END }
+        weatherBox.addView(weatherTemp)
+        weatherBox.addView(weatherOutlook)
+        header.addView(weatherBox, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
         root.addView(header)
 
         grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -353,7 +426,22 @@ class MainActivity : Activity() {
 
         footerView = text(12f, textDim).apply { maxLines = 1 }
         root.addView(footerView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4f) })
-        return root
+
+        // Nachtmodus: schwarze Fläche über allem. Antippen zeigt die Anzeige für 2 Minuten.
+        val container = FrameLayout(this)
+        container.addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        nightOverlay = TextView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            setTextColor(Color.parseColor("#262626"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            text = "Nachtmodus · antippen zum Anzeigen"
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener { wakeUp() }
+        }
+        container.addView(nightOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        return container
     }
 
     /** Minuten bis zur Abfahrt. Bis eine Minute nach der Abfahrtszeit gilt der Bus als „jetzt“ da. */
@@ -402,7 +490,8 @@ class MainActivity : Activity() {
         // Footer: Quelle (CC BY verlangt Namensnennung) + Stand / Fehler
         val stand = fresh?.let { "Stand " + timeSecFmt.format(Date(it.fetchedAt + it.clockOffset)) } ?: "lade …"
         val err = lastError?.let { "  ·  Verbindung gestört: $it" } ?: ""
-        footerView.text = "Datenquelle: Wiener Linien (CC BY 4.0)  ·  $stand$err"
+        val weatherCredit = if (settings.weatherEnabled && weather != null) ", Wetter: Open-Meteo.com" else ""
+        footerView.text = "Daten: Wiener Linien$weatherCredit (CC BY 4.0)  ·  $stand$err"
         footerView.setTextColor(if (lastError != null) amber else textDim)
 
         // Störungsmeldungen
@@ -419,7 +508,8 @@ class MainActivity : Activity() {
 
         // Tafeln nur neu aufbauen, wenn sich etwas geändert hat
         val boards = r?.boards.orEmpty()
-        val sig = boards.joinToString("|") { b ->
+        val walk = settings.walkMinutes
+        val sig = walk.toString() + boards.joinToString("|") { b ->
             b.rbl.toString() + b.line + b.towards + b.trafficJam + b.departures.filter { minutesUntil(it, now) >= 0 }
                 .take(3).joinToString(",") { "${minutesUntil(it, now)}${it.realtime}${it.towards}${delayMinutes(it)}" }
         } + (r == null) + stale + (lastError != null)
@@ -455,7 +545,7 @@ class MainActivity : Activity() {
         boards.chunked(cols).forEach { rowBoards ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             rowBoards.forEachIndexed { i, b ->
-                row.addView(panel(b, now, scale, maxDeps), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                row.addView(panel(b, now, scale, maxDeps, walk[b.rbl] ?: 0), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
                     if (i > 0) leftMargin = gap
                 })
             }
@@ -473,7 +563,7 @@ class MainActivity : Activity() {
      * @param scale Faktor für Schriftgrößen und Abstände (1 = volle Größe)
      * @param maxDeps wie viele Abfahrten je Tafel gezeigt werden
      */
-    private fun panel(b: LineBoard, now: Long, scale: Float, maxDeps: Int): View {
+    private fun panel(b: LineBoard, now: Long, scale: Float, maxDeps: Int, walk: Int): View {
         fun sz(v: Float) = v * scale
         val p = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -497,7 +587,16 @@ class MainActivity : Activity() {
         head.addView(names, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         p.addView(head)
 
-        val upcoming = b.departures.filter { minutesUntil(it, now) >= 0 }.take(maxDeps)
+        // Mit Gehzeit: nur Abfahrten, die man zu Fuß noch erreicht
+        val upcoming = b.departures.filter { minutesUntil(it, now) >= maxOf(0, walk) }.take(maxDeps)
+        if (walk > 0 && upcoming.isNotEmpty()) {
+            val leave = minutesUntil(upcoming[0], now) - walk
+            val leaveAt = timeFmt.format(Date(now + leave * 60_000L))
+            p.addView(text(sz(20f), if (leave <= 1) green else if (leave <= 5) amber else textDim, true).apply {
+                text = if (leave <= 1) "Jetzt losgehen!" else "In $leave min losgehen ($leaveAt)"
+                setPadding(0, dp(sz(6f)), 0, 0)
+            })
+        }
         if (upcoming.isEmpty()) {
             p.addView(text(sz(22f), textDim).apply { text = "Keine Abfahrten angekündigt" },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(sz(10f)) })
@@ -560,17 +659,43 @@ class MainActivity : Activity() {
             )
     }
 
-    private fun applyNightDim() {
+    private fun nightWindowNow(): Boolean {
         // Korrigierte Uhrzeit (Serverzeit) in Wiener Zeit, nicht die evtl. falsch gehende Tablet-Uhr
         val now = System.currentTimeMillis() + (result?.clockOffset ?: 0L)
         val hour = Calendar.getInstance(vienna).apply { timeInMillis = now }.get(Calendar.HOUR_OF_DAY)
-        val night = settings.nightDim && (hour >= 23 || hour < 6)
+        return settings.nightDim && settings.isNightHour(hour)
+    }
+
+    /** Keine Abfahrt in der nächsten Stunde an allen gewählten Haltestellen (nur mit aktuellen Daten). */
+    private fun nothingWithinHour(): Boolean {
+        val r = result ?: return false
+        if (System.currentTimeMillis() - r.fetchedAt > STALE_MS) return false
+        val now = System.currentTimeMillis() + r.clockOffset
+        return r.boards.none { b -> b.departures.any { minutesUntil(it, now) in 0..60 } }
+    }
+
+    private fun applyNightMode() {
+        val awake = android.os.SystemClock.elapsedRealtime() < wakeUntil
+        val night = nightWindowNow() || (settings.nightDim && settings.darkWhenNoDepartures && nothingWithinHour())
+        val dark = night && !awake
+        val wasDark = isDark
+        isDark = dark
+        nightOverlay.visibility = if (dark && settings.nightBlack) View.VISIBLE else View.GONE
         val lp = window.attributes
-        val target = if (night) 0.03f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        val target = if (dark) 0.02f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         if (lp.screenBrightness != target) {
             lp.screenBrightness = target
             window.attributes = lp
         }
+        // Aus dem Nachtmodus zurück: sofort frische Daten
+        if (wasDark && !dark) { lastSignature = ""; refresh() }
+    }
+
+    /** Antippen im Nachtmodus: 2 Minuten normal anzeigen. */
+    private fun wakeUp() {
+        wakeUntil = android.os.SystemClock.elapsedRealtime() + 2 * 60_000L
+        applyNightMode()
+        render()
     }
 
     // ---------------------------------------------------------------- Kiosk
@@ -623,6 +748,7 @@ class MainActivity : Activity() {
         val selBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         box.addView(selBox)
         lateinit var renderSel: () -> Unit
+        val walkWork = HashMap(settings.walkMinutes)
         renderSel = {
             selBox.removeAllViews()
             if (work.isEmpty()) {
@@ -636,6 +762,24 @@ class MainActivity : Activity() {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                     setPadding(0, dp(4f), dp(8f), dp(4f))
                 }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                // Gehzeit zur Haltestelle für „Jetzt losgehen“
+                row.addView(Button(this).apply {
+                    val w = walkWork[rbl] ?: 0
+                    text = if (w > 0) "Weg $w min" else "Weg –"
+                    setOnClickListener {
+                        val picker = NumberPicker(this@MainActivity).apply {
+                            minValue = 0; maxValue = 30; value = walkWork[rbl] ?: 0
+                            descendantFocusability = NumberPicker.FOCUS_BLOCK_DESCENDANTS
+                        }
+                        AlertDialog.Builder(this@MainActivity, android.R.style.Theme_Material_Dialog_Alert)
+                            .setTitle("Gehzeit zur Haltestelle (Minuten)")
+                            .setMessage("0 = aus. Mit Gehzeit zeigt die Tafel, wann du losgehen musst, und blendet Abfahrten aus, die du nicht mehr erreichst.")
+                            .setView(picker)
+                            .setPositiveButton("OK") { _, _ -> walkWork[rbl] = picker.value; renderSel() }
+                            .setNegativeButton("Abbrechen", null)
+                            .show()
+                    }
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                 if (index > 0) row.addView(Button(this).apply {
                     text = "↑"
                     setOnClickListener {
@@ -658,8 +802,43 @@ class MainActivity : Activity() {
             setOnClickListener { showStopSearch(work) { renderSel() } }
         })
 
-        val dim = CheckBox(this).apply { text = "Nachts dimmen (23 bis 6 Uhr)"; isChecked = settings.nightDim }
+        box.addView(label("Nachtmodus"))
+        val dim = CheckBox(this).apply { text = "Nachtmodus an"; isChecked = settings.nightDim }
         box.addView(dim)
+        val hours = (0..23).map { "%02d Uhr".format(it) }.toTypedArray()
+        fun hourPicker(value: Int) = NumberPicker(this).apply {
+            minValue = 0; maxValue = 23; displayedValues = hours; this.value = value
+            wrapSelectorWheel = true
+            descendantFocusability = NumberPicker.FOCUS_BLOCK_DESCENDANTS
+        }
+        val fromPicker = hourPicker(settings.nightFrom)
+        val toPicker = hourPicker(settings.nightTo)
+        box.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(this@MainActivity).apply { text = "von  "; setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f) })
+            addView(fromPicker)
+            addView(TextView(this@MainActivity).apply { text = "   bis  "; setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f) })
+            addView(toPicker)
+        })
+        val black = CheckBox(this).apply { text = "Bildschirm schwarz (sonst nur stark gedimmt)"; isChecked = settings.nightBlack }
+        box.addView(black)
+        val noDeps = CheckBox(this).apply {
+            text = "Auch dunkel, wenn in der nächsten Stunde nichts fährt"
+            isChecked = settings.darkWhenNoDepartures
+        }
+        box.addView(noDeps)
+        box.addView(TextView(this).apply {
+            text = "Antippen zeigt die Anzeige im Nachtmodus für 2 Minuten."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        })
+
+        box.addView(label("Wetter"))
+        val weatherBox = CheckBox(this).apply {
+            text = "Wetter anzeigen (Open-Meteo, Standort ≈ gewählte Haltestellen)"
+            isChecked = settings.weatherEnabled
+        }
+        box.addView(weatherBox)
 
         val owner = isDeviceOwner
         val pin = CheckBox(this).apply {
@@ -713,6 +892,14 @@ class MainActivity : Activity() {
             .setPositiveButton("Speichern") { _, _ ->
                 settings.selection = work
                 settings.nightDim = dim.isChecked
+                settings.nightFrom = fromPicker.value
+                settings.nightTo = toPicker.value
+                settings.nightBlack = black.isChecked
+                settings.darkWhenNoDepartures = noDeps.isChecked
+                settings.weatherEnabled = weatherBox.isChecked
+                settings.walkMinutes = walkWork.filterKeys { it in work.keys }
+                wakeUntil = 0L
+                nextWeatherAt = 0L
                 val pinChanged = settings.pinScreen != pin.isChecked
                 settings.pinScreen = pin.isChecked
                 if (pinChanged && !pin.isChecked && inLockTask()) try { stopLockTask() } catch (_: Exception) {}

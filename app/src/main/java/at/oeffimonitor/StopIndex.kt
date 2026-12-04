@@ -7,7 +7,13 @@ import java.util.Locale
 /** Ein Haltepunkt: eine Linie in eine Richtung an einer Station. */
 data class Platform(val rbl: Int, val line: String, val towards: String)
 
-data class Station(val name: String, val municipality: String, val platforms: List<Platform>) {
+data class Station(
+    val name: String,
+    val municipality: String,
+    val platforms: List<Platform>,
+    val lat: Double? = null,
+    val lon: Double? = null,
+) {
     val label: String get() = if (municipality.isEmpty()) name else "$name ($municipality)"
     internal val norm: String = StopIndex.normalize(if (municipality.isEmpty()) name else "$name $municipality")
     internal val tokens: List<String> = norm.split(' ').filter { it.isNotEmpty() }
@@ -29,10 +35,12 @@ object StopIndex {
             val list = ArrayList<Station>(2000)
             var name: String? = null
             var muni = ""
+            var lat: Double? = null
+            var lon: Double? = null
             var plats = ArrayList<Platform>()
             fun flush() {
                 val n = name ?: return
-                if (plats.isNotEmpty()) list += Station(n, muni, plats)
+                if (plats.isNotEmpty()) list += Station(n, muni, plats, lat, lon)
             }
             context.assets.open("stops.tsv").bufferedReader(Charsets.UTF_8).useLines { lines ->
                 for (line in lines) {
@@ -42,6 +50,8 @@ object StopIndex {
                             flush()
                             name = f.getOrNull(1).orEmpty()
                             muni = f.getOrNull(2).orEmpty()
+                            lat = f.getOrNull(3)?.toDoubleOrNull()
+                            lon = f.getOrNull(4)?.toDoubleOrNull()
                             plats = ArrayList()
                         }
                         "P" -> {

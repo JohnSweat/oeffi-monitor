@@ -119,10 +119,32 @@ Klappt `dpm set-device-owner` nicht (Meldung „already some accounts“ oder
 - Stürzt die App mehrmals hintereinander ab, zeigt sie die Fehlermeldung und
   sucht sofort und alle 5 Minuten nach einer reparierten Version.
 
+## Jetzt losgehen
+
+In den Einstellungen lässt sich je Haltestelle die Gehzeit eintragen („Weg“).
+Die Tafel zeigt dann „In 4 min losgehen (15:31)“ bzw. „Jetzt losgehen!“ und
+blendet Abfahrten aus, die man zu Fuß nicht mehr erreicht.
+
+## Wetter
+
+Rechts oben stehen Temperatur, Wetterlage und ob in den nächsten 8 Stunden
+Regen oder Schnee kommt („Regen ab 17 Uhr (70 %)“). Quelle ist
+[Open-Meteo](https://open-meteo.com) (ohne Schlüssel, CC BY 4.0). Als Standort
+dient der Mittelpunkt der gewählten Haltestellen, auf 2 Nachkommastellen
+gerundet (etwa 1 km). Abschaltbar in den Einstellungen.
+
 ## Nachtmodus
 
-Zwischen 23 und 6 Uhr wird der Bildschirm stark gedimmt (in den Einstellungen
-abschaltbar).
+Einstellbares Zeitfenster (Standard 23 bis 6 Uhr). Der Bildschirm wird schwarz
+oder nur stark gedimmt, optional auch dann, wenn in der nächsten Stunde nichts
+fährt. Antippen zeigt die Anzeige für 2 Minuten. Während des Zeitfensters fragt
+die App keine Abfahrten ab.
+
+## Verbindungen nach außen
+
+Das Tablet baut nur ausgehende HTTPS-Verbindungen auf:
+`www.wienerlinien.at` (Abfahrten, alle 20 s), `api.open-meteo.com` (Wetter,
+alle 15 min), `api.github.com` und GitHub-Downloads (Updates, stündlich).
 
 ## Technik
 

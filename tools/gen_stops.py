@@ -8,7 +8,7 @@ Aufruf:
   python3 tools/gen_stops.py ORDNER       # nimmt die CSVs aus ORDNER
 
 Format (Tab-getrennt, UTF-8):
-  S <Name> <Gemeinde>          eine Haltestelle (Gemeinde leer = Wien)
+  S <Name> <Gemeinde> <Breite> <Länge>   eine Haltestelle (Gemeinde leer = Wien), WGS84
   P <RBL> <Linie> <Richtung>   ein Haltepunkt einer Linie, gehört zur Station darüber
 """
 import csv
@@ -102,16 +102,24 @@ def main():
         if muni == "Wien":
             muni = ""
         uniq = sorted(set(plats), key=lambda p: (line_sort_key(p[1]), p[2], int(p[0])))
-        out.append((name, muni, uniq))
+        coords = []
+        for r in rbls:
+            try:
+                coords.append((float(stop[r]["Latitude"]), float(stop[r]["Longitude"])))
+            except (KeyError, ValueError):
+                pass
+        lat = f"{sum(c[0] for c in coords) / len(coords):.5f}" if coords else ""
+        lon = f"{sum(c[1] for c in coords) / len(coords):.5f}" if coords else ""
+        out.append((name, muni, uniq, lat, lon))
 
     out.sort(key=lambda s: (s[0].lower(), s[1]))
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
-        for name, muni, plats in out:
-            f.write(f"S\t{name}\t{muni}\n")
+        for name, muni, plats, lat, lon in out:
+            f.write(f"S\t{name}\t{muni}\t{lat}\t{lon}\n")
             for rbl, line, towards in plats:
                 f.write(f"P\t{rbl}\t{line}\t{towards}\n")
-    print(f"{len(out)} Haltestellen, {sum(len(p) for _, _, p in out)} Haltepunkte -> {os.path.normpath(OUT)}")
+    print(f"{len(out)} Haltestellen, {sum(len(o[2]) for o in out)} Haltepunkte -> {os.path.normpath(OUT)}")
 
 
 if __name__ == "__main__":
