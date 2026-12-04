@@ -37,6 +37,8 @@ echo (lange auf die Uhrzeit druecken).
 set "RBLS="
 set /p RBLS=RBL-Nummern: 
 if defined RBLS set "RBLS=%RBLS: =%"
+rem Strichpunkt wuerde die Shell am Tablet als Befehlstrenner lesen: durch Komma ersetzen
+if defined RBLS set "RBLS=%RBLS:;=,%"
 
 echo Starte App ...
 if defined RBLS (
@@ -65,8 +67,10 @@ echo Kiosk-Modus ist eingerichtet.
 goto done
 
 :nokiosk
-rem Ohne Device Owner braucht das Selbst-Update "Unbekannte Quellen" (Android 7).
-"%ADB%" shell settings put secure install_non_market_apps 1
+rem Ohne Device Owner braucht das Selbst-Update die Erlaubnis, Apps zu installieren:
+rem bis Android 7 global ("Unbekannte Quellen"), ab Android 8 je App.
+"%ADB%" shell settings put secure install_non_market_apps 1 >nul 2>&1
+"%ADB%" shell appops set at.oeffimonitor REQUEST_INSTALL_PACKAGES allow >nul 2>&1
 echo Ohne Kiosk-Modus: Updates muessen am Tablet einmal bestaetigt werden.
 
 :done

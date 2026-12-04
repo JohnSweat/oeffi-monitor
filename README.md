@@ -63,6 +63,13 @@ adb shell dpm set-device-owner at.oeffimonitor/.AdminReceiver
 adb shell am start -n at.oeffimonitor/.MainActivity --es rbls "1234,5678"
 ```
 
+Ohne Kiosk-Modus braucht das Selbst-Update ab Android 8 zusätzlich die Erlaubnis,
+Apps zu installieren (macht `install.bat` automatisch):
+
+```
+adb shell appops set at.oeffimonitor REQUEST_INSTALL_PACKAGES allow
+```
+
 Nach der Einrichtung kann USB-Debugging wieder ausgeschaltet werden
 (Entwickleroptionen). Updates laufen ohnehin über WLAN.
 

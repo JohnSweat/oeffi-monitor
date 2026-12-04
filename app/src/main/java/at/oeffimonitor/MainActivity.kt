@@ -31,7 +31,9 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class MainActivity : Activity() {
 
@@ -64,9 +66,13 @@ class MainActivity : Activity() {
     private var lastSignature = ""
     private var tick = 0
 
-    private val timeFmt = SimpleDateFormat("HH:mm", Locale.GERMAN)
-    private val timeSecFmt = SimpleDateFormat("HH:mm:ss", Locale.GERMAN)
-    private val dateFmt = SimpleDateFormat("EEEE, d. MMMM", Locale.GERMAN)
+    // Fest auf Wien: nach einem Zurücksetzen steht die Tablet-Zeitzone oft auf UTC.
+    // de-AT liefert österreichische Monatsnamen ("Jänner").
+    private val vienna: TimeZone = TimeZone.getTimeZone("Europe/Vienna")
+    private val localeAt = Locale("de", "AT")
+    private val timeFmt = SimpleDateFormat("HH:mm", localeAt).apply { timeZone = vienna }
+    private val timeSecFmt = SimpleDateFormat("HH:mm:ss", localeAt).apply { timeZone = vienna }
+    private val dateFmt = SimpleDateFormat("EEEE, d. MMMM", localeAt).apply { timeZone = vienna }
 
     // Farben
     private val wlRed = Color.parseColor("#E2001A")
@@ -93,7 +99,10 @@ class MainActivity : Activity() {
                 WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
         )
         setContentView(buildLayout())
-        applyIntentConfig(intent)
+        // Nur beim echten Start: Baut Android die Activity neu auf (z. B. Schriftgröße/Sprache
+        // geändert), käme sonst das ursprüngliche Start-Intent von install.bat erneut und würde
+        // die inzwischen am Tablet geänderten Haltestellen überschreiben.
+        if (savedInstanceState == null) applyIntentConfig(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -134,9 +143,12 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        // Ausstehende Posts (z. B. refresh() nach einer laufenden Abfrage) verwerfen,
+        // sonst landen sie bei bereits gestoppten Executors.
+        handler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         updateExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -170,44 +182,55 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
-        if (loading || settings.rbls.isEmpty()) return
+        if (loading || settings.rbls.isEmpty() || executor.isShutdown) return
         loading = true
         val rbls = settings.rbls
         val lines = settings.lines
         val generation = configGeneration
-        executor.execute {
-            var outdated = false
-            try {
-                val r = WlApi.fetch(rbls, lines)
-                outdated = generation != configGeneration
-                if (!outdated) {
-                    result = r
-                    lastError = null
-                }
-            } catch (e: Exception) {
-                outdated = generation != configGeneration
-                if (!outdated) lastError = (e.javaClass.simpleName + ": " + (e.message ?: "")).take(140)
-            } finally {
-                loading = false
-                handler.post {
-                    lastSignature = ""
-                    render()
-                    // Einstellungen wurden während der Abfrage geändert: gleich neu laden
-                    if (outdated) refresh()
-                }
+        try {
+            executor.execute { fetchInBackground(rbls, lines, generation) }
+        } catch (_: RejectedExecutionException) {
+            loading = false
+        }
+    }
+
+    /** Läuft im Hintergrund-Thread. */
+    private fun fetchInBackground(rbls: List<Int>, lines: Set<String>, generation: Int) {
+        var outdated = false
+        try {
+            val r = WlApi.fetch(rbls, lines)
+            outdated = generation != configGeneration
+            if (!outdated) {
+                result = r
+                lastError = null
+            }
+        } catch (e: Exception) {
+            outdated = generation != configGeneration
+            if (!outdated) lastError = (e.javaClass.simpleName + ": " + (e.message ?: "")).take(140)
+        } finally {
+            loading = false
+            handler.post {
+                lastSignature = ""
+                render()
+                // Einstellungen wurden während der Abfrage geändert: gleich neu laden
+                if (outdated) refresh()
             }
         }
     }
 
     private fun checkForUpdate(interactive: Boolean) {
-        if (updating) return
+        if (updating || updateExecutor.isShutdown) return
         // Ohne Device Owner braucht das Update eine Bestätigung am Tablet. Ist der Bildschirm
         // angeheftet, kann Android den Dialog nicht zeigen: bei manueller Suche Anheften lösen.
         if (interactive && !isDeviceOwner && inLockTask()) try { stopLockTask() } catch (_: Exception) {}
         val allowPrompt = isDeviceOwner || !inLockTask()
         updating = true
-        updateExecutor.execute {
-            try { Updater.checkAndInstall(this, interactive, allowPrompt) } finally { updating = false }
+        try {
+            updateExecutor.execute {
+                try { Updater.checkAndInstall(this, interactive, allowPrompt) } finally { updating = false }
+            }
+        } catch (_: RejectedExecutionException) {
+            updating = false
         }
     }
 
@@ -320,49 +343,66 @@ class MainActivity : Activity() {
             return
         }
 
-        val cols = if (boards.size == 1) 1 else 2
+        // Viele Tafeln (jede Linie/Richtung je Haltepunkt ist eine eigene) passen sonst nicht auf
+        // ein kleines Tablet: ab 5 Tafeln drei Spalten, ab der dritten Zeile kleinere Schrift.
+        val cols = when {
+            boards.size == 1 -> 1
+            boards.size <= 4 -> 2
+            else -> 3
+        }
+        val rows = (boards.size + cols - 1) / cols
+        val scale = (if (rows <= 2) 1f else 2f / rows).coerceAtLeast(0.45f) * (if (cols == 3) 0.85f else 1f)
+        val maxDeps = if (rows >= 3) 2 else 3
+        val gap = dp(10f * scale)
         boards.chunked(cols).forEach { rowBoards ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             rowBoards.forEachIndexed { i, b ->
-                row.addView(panel(b, now), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                    if (i > 0) leftMargin = dp(10f)
+                row.addView(panel(b, now, scale, maxDeps), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    if (i > 0) leftMargin = gap
                 })
             }
-            // leere Zelle auffüllen, damit Spalten gleich breit bleiben
-            if (rowBoards.size < cols) row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = dp(10f) })
+            // leere Zellen auffüllen, damit Spalten gleich breit bleiben
+            repeat(cols - rowBoards.size) {
+                row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = gap })
+            }
             grid.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                if (grid.childCount > 0) topMargin = dp(10f)
+                if (grid.childCount > 0) topMargin = gap
             })
         }
     }
 
-    private fun panel(b: LineBoard, now: Long): View {
+    /**
+     * @param scale Faktor für Schriftgrößen und Abstände (1 = volle Größe)
+     * @param maxDeps wie viele Abfahrten je Tafel gezeigt werden
+     */
+    private fun panel(b: LineBoard, now: Long, scale: Float, maxDeps: Int): View {
+        fun sz(v: Float) = v * scale
         val p = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(panelBg, 14f)
-            setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
+            background = rounded(panelBg, sz(14f))
+            setPadding(dp(sz(14f)), dp(sz(10f)), dp(sz(14f)), dp(sz(10f)))
         }
 
         // Kopf: Linien-Badge + Haltestelle + Richtung
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        head.addView(text(26f, Color.WHITE, true).apply {
+        head.addView(text(sz(26f), Color.WHITE, true).apply {
             text = b.line
-            background = rounded(wlRed, 6f)
-            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+            background = rounded(wlRed, sz(6f))
+            setPadding(dp(sz(10f)), dp(sz(4f)), dp(sz(10f)), dp(sz(4f)))
         })
-        val names = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12f), 0, 0, 0) }
-        names.addView(text(24f, textMain, true).apply { text = "→ ${b.towards}" })
-        names.addView(text(15f, textDim).apply {
+        val names = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(sz(12f)), 0, 0, 0) }
+        names.addView(text(sz(24f), textMain, true).apply { text = "→ ${b.towards}" })
+        names.addView(text(sz(15f), textDim).apply {
             text = "ab ${b.stopTitle}" + if (b.trafficJam) "   ·   Stau gemeldet" else ""
             if (b.trafficJam) setTextColor(amber)
         })
         head.addView(names, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         p.addView(head)
 
-        val upcoming = b.departures.filter { minutesUntil(it, now) >= 0 }.take(3)
+        val upcoming = b.departures.filter { minutesUntil(it, now) >= 0 }.take(maxDeps)
         if (upcoming.isEmpty()) {
-            p.addView(text(22f, textDim).apply { text = "Keine Abfahrten angekündigt" },
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(10f) })
+            p.addView(text(sz(22f), textDim).apply { text = "Keine Abfahrten angekündigt" },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(sz(10f)) })
             return p
         }
 
@@ -372,11 +412,11 @@ class MainActivity : Activity() {
         val first = upcoming[0]
         val big = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         val m0 = minutesUntil(first, now)
-        big.addView(text(if (m0 == 0) 46f else 66f, if (first.realtime) green else textMain, true).apply {
+        big.addView(text(sz(if (m0 == 0) 46f else 66f), if (first.realtime) green else textMain, true).apply {
             text = if (m0 == 0) "jetzt" else "$m0"
             gravity = Gravity.CENTER
         })
-        big.addView(text(16f, textDim).apply {
+        big.addView(text(sz(16f), textDim).apply {
             text = (if (m0 == 0) "" else "min · ") + timeFmt.format(Date(first.time)) + if (!first.realtime) " (Plan)" else ""
             gravity = Gravity.CENTER
         })
@@ -386,20 +426,21 @@ class MainActivity : Activity() {
         val rest = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL }
         upcoming.drop(1).forEach { d ->
             val m = minutesUntil(d, now)
-            rest.addView(text(28f, if (d.realtime) textMain else textDim, true).apply {
+            rest.addView(text(sz(28f), if (d.realtime) textMain else textDim, true).apply {
                 text = "$m min"
             })
-            rest.addView(text(14f, textDim).apply {
+            rest.addView(text(sz(14f), textDim).apply {
                 text = timeFmt.format(Date(d.time)) + (if (d.towards != b.towards) "  → ${d.towards}" else "") +
                     if (!d.realtime) " (Plan)" else ""
-                setPadding(0, 0, 0, dp(6f))
+                setPadding(0, 0, 0, dp(sz(6f)))
             })
         }
         body.addView(rest, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f))
-        p.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(6f) })
+        p.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(sz(6f)) })
 
         if (first.towards != b.towards) {
-            p.addView(text(14f, amber).apply { text = "Nächster Bus nur bis ${first.towards}" })
+            // Nicht "Bus": gilt genauso für Straßenbahn und U-Bahn
+            p.addView(text(sz(14f), amber).apply { text = "Nächste Fahrt nur bis ${first.towards}" })
         }
         return p
     }
@@ -419,7 +460,9 @@ class MainActivity : Activity() {
     }
 
     private fun applyNightDim() {
-        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        // Korrigierte Uhrzeit (Serverzeit) in Wiener Zeit, nicht die evtl. falsch gehende Tablet-Uhr
+        val now = System.currentTimeMillis() + (result?.clockOffset ?: 0L)
+        val hour = Calendar.getInstance(vienna).apply { timeInMillis = now }.get(Calendar.HOUR_OF_DAY)
         val night = settings.nightDim && (hour >= 23 || hour < 6)
         val lp = window.attributes
         val target = if (night) 0.03f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE

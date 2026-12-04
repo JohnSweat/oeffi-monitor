@@ -38,7 +38,9 @@ object Updater {
     fun status(context: Context): String = prefs(context).getString("status", null) ?: "noch nicht geprüft"
 
     fun setStatus(context: Context, s: String) {
-        val time = java.text.SimpleDateFormat("dd.MM. HH:mm", java.util.Locale.GERMAN).format(java.util.Date())
+        val time = java.text.SimpleDateFormat("dd.MM. HH:mm", java.util.Locale.GERMAN)
+            .apply { timeZone = java.util.TimeZone.getTimeZone("Europe/Vienna") }
+            .format(java.util.Date())
         prefs(context).edit().putString("status", "$time: $s").apply()
     }
 

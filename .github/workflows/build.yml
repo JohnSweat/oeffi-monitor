@@ -32,13 +32,12 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      # Der Signierschlüssel liegt verschlüsselt im Repo, das Passwort nur im Secret SIGNING_PASSWORD
-      # (ersatzweise im Secret TEST).
+      # Der Signierschlüssel liegt verschlüsselt im Repo, das Passwort nur im Secret SIGNING_PASSWORD.
       # Beim allerersten Build erzeugt die CI den Schlüssel selbst und legt ihn verschlüsselt ab.
       # Ohne gleichbleibenden Schlüssel kann sich die App auf dem Tablet nicht selbst updaten.
       - name: Signierschlüssel bereitstellen
         env:
-          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD || secrets.TEST }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: |
           if [ -z "$SIGNING_PASSWORD" ]; then
             # Nur Probe-Build (Debug-Schlüssel), kein Release: so eine APK passt nicht zum Tablet.
@@ -75,7 +74,7 @@ jobs:
 
       - name: APK bauen
         env:
-          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD || secrets.TEST }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: |
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           chmod +x gradlew
