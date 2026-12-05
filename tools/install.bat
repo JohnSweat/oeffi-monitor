@@ -21,11 +21,24 @@ echo.
 
 echo Installiere App ...
 "%ADB%" install -r "%~dp0oeffi-monitor.apk"
-if errorlevel 1 (
-  echo Installation fehlgeschlagen.
+if not errorlevel 1 goto installed
+echo.
+echo Installation fehlgeschlagen. Meist ist eine anders signierte Version installiert
+echo (z. B. selbst gebaut). Die muss einmal entfernt werden, die Haltestellen gehen
+echo dabei verloren. Ist Kiosk-Modus aktiv: vorher in der App "Device Owner aufheben".
+set /p UNINST=Alte Version deinstallieren und neu installieren? [j/N] 
+if /i not "%UNINST%"=="j" (
   pause
   exit /b 1
 )
+"%ADB%" uninstall at.oeffimonitor
+"%ADB%" install "%~dp0oeffi-monitor.apk"
+if errorlevel 1 (
+  echo Installation erneut fehlgeschlagen.
+  pause
+  exit /b 1
+)
+:installed
 
 echo Bildschirm bleibt am Ladegeraet dauerhaft an ...
 "%ADB%" shell settings put global stay_on_while_plugged_in 7

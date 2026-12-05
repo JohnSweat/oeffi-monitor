@@ -917,7 +917,16 @@ class MainActivity : Activity() {
             else "Kiosk-Modus: kein Device Owner eingerichtet (siehe Anleitung im Repo)"
         ))
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "?" }
-        box.addView(TextView(this).apply { text = "Version $version  ·  Android ${Build.VERSION.RELEASE}"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f) })
+        val signed = when (Updater.isReleaseSigned(this)) {
+            true -> "Release-Signatur ✓"
+            false -> "NICHT Release-signiert, keine Updates möglich"
+            null -> "Signatur unbekannt"
+        }
+        box.addView(TextView(this).apply {
+            text = "Version $version  ·  Android ${Build.VERSION.RELEASE}  ·  $signed  ·  " +
+                (if (isDeviceOwner) "Device Owner (Updates ohne Rückfrage)" else "kein Device Owner (Updates mit Rückfrage)")
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        })
 
         box.addView(TextView(this).apply {
             text = "Update: ${Updater.status(this@MainActivity)}"

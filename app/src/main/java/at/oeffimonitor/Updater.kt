@@ -29,6 +29,31 @@ object Updater {
     private const val RETRY_AFTER_FAILURE_MS = 24 * 60 * 60_000L
     private const val MAX_APK_BYTES = 50L * 1024 * 1024
 
+    /**
+     * SHA-256 des Zertifikats, mit dem die CI alle Releases signiert (öffentlich, steht in jeder APK).
+     * Ist die installierte App anders signiert (z. B. lokal gebaut), kann Android kein Release
+     * darüber installieren. Dann gar nicht erst nachfragen, sondern das klar anzeigen.
+     */
+    private const val RELEASE_CERT_SHA256 =
+        "545672DB2E06DA9AF284519648259FF45A32B9A3CB2BEDDCCED7047F95FEA2B6"
+
+    /** true = installierte App ist mit dem Release-Schlüssel signiert, null = unbekannt. */
+    fun isReleaseSigned(context: Context): Boolean? = try {
+        @Suppress("DEPRECATION")
+        val info = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+        @Suppress("DEPRECATION")
+        val sig = info.signatures?.firstOrNull()?.toByteArray()
+        sig?.let {
+            val hex = java.security.MessageDigest.getInstance("SHA-256").digest(it)
+                .joinToString("") { b -> "%02X".format(b) }
+            hex == RELEASE_CERT_SHA256.replace(" ", "")
+        }
+    } catch (_: Exception) { null }
+
+    const val WRONG_KEY_HINT = "Diese Installation ist nicht mit dem Release-Schlüssel signiert " +
+        "(vermutlich lokal gebaut). Updates sind so nicht möglich: App einmal per ADB deinstallieren " +
+        "und die oeffi-monitor.apk aus dem GitHub-Release installieren."
+
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun currentVersionCode(context: Context): Int =
@@ -105,6 +130,10 @@ object Updater {
             }
             if (!interactive && recentlyFailed(ctx, remote)) {
                 // Status nicht überschreiben: dort steht der Grund des Fehlschlags
+                return
+            }
+            if (isReleaseSigned(ctx) == false) {
+                setStatus(ctx, "$tag verfügbar. $WRONG_KEY_HINT")
                 return
             }
             val owner = isDeviceOwner(ctx)
@@ -238,12 +267,20 @@ class UpdateResultReceiver : BroadcastReceiver() {
             else -> {
                 // Abgelehnt, Signaturkonflikt, zu wenig Speicher, …: 24 h nicht erneut versuchen
                 Updater.markFailed(context, versionCode)
-                val hint = if (status == PackageInstaller.STATUS_FAILURE_BLOCKED)
-                    " (am Tablet „Unbekannte Quellen“ erlauben oder Kiosk-Modus einrichten)" else ""
+                val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""
+                val hint = when {
+                    status == PackageInstaller.STATUS_FAILURE_BLOCKED ->
+                        " (am Tablet „Unbekannte Quellen“ erlauben oder Kiosk-Modus einrichten)"
+                    status == PackageInstaller.STATUS_FAILURE_CONFLICT ||
+                        msg.contains("INCOMPATIBLE", true) || msg.contains("signature", true) ->
+                        ". " + Updater.WRONG_KEY_HINT
+                    status == PackageInstaller.STATUS_FAILURE_STORAGE -> " (zu wenig Speicher)"
+                    status == PackageInstaller.STATUS_FAILURE_ABORTED -> " (abgebrochen)"
+                    else -> ""
+                }
                 Updater.setStatus(
                     context,
-                    "$tag nicht installiert (Status $status): " +
-                        (intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "") + hint,
+                    "$tag nicht installiert (Status $status): $msg$hint",
                 )
             }
         }
