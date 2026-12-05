@@ -61,6 +61,9 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
     private val updateExecutor = Executors.newSingleThreadExecutor()
+    private val planExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var planLoading = false
+    private var nextPlanAt = 0L
     @Volatile private var updating = false
     private lateinit var settings: Settings
 
@@ -202,6 +205,7 @@ class MainActivity : Activity() {
         result = null
         lastError = null
         lastSignature = ""
+        nextPlanAt = 0L
     }
 
     override fun onResume() {
@@ -226,6 +230,7 @@ class MainActivity : Activity() {
         handler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         updateExecutor.shutdownNow()
+        planExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -258,6 +263,7 @@ class MainActivity : Activity() {
         // Im Nachtmodus (Zeitfenster) keine Abfragen: spart Daten und schont die API
         if (tick % Settings.REFRESH_SECONDS == 0 && !(isDark && nightWindowNow())) refresh()
         if (android.os.SystemClock.elapsedRealtime() >= nextWeatherAt) refreshWeather()
+        if (android.os.SystemClock.elapsedRealtime() >= nextPlanAt) refreshPlan()
         // Selbst-Update: 2 Minuten nach dem Start, danach stündlich
         if (android.os.SystemClock.elapsedRealtime() >= nextUpdateCheck) {
             nextUpdateCheck = android.os.SystemClock.elapsedRealtime() + UPDATE_INTERVAL_MS
@@ -316,6 +322,27 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Fahrplan alle 10 Minuten prüfen (lädt höchstens täglich neu) und bei geänderter Auswahl neu lesen. */
+    private fun refreshPlan() {
+        nextPlanAt = android.os.SystemClock.elapsedRealtime() + 10 * 60_000L
+        if (planLoading || planExecutor.isShutdown) return
+        val rbls = settings.rbls.toSet()
+        if (rbls.isEmpty()) return
+        val now = System.currentTimeMillis() + (result?.clockOffset ?: 0L)
+        planLoading = true
+        try {
+            planExecutor.execute {
+                try { Timetable.refresh(applicationContext, rbls, now) } catch (_: Exception) {
+                } finally {
+                    planLoading = false
+                    handler.post { lastSignature = ""; render() }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            planLoading = false
+        }
+    }
+
     private fun renderWeather() {
         val w = weather?.takeIf { settings.weatherEnabled && System.currentTimeMillis() - it.fetchedAt < 2 * 60 * 60_000L }
         if (w == null) {
@@ -357,7 +384,8 @@ class MainActivity : Activity() {
         // Ohne Device Owner braucht das Update eine Bestätigung am Tablet. Ist der Bildschirm
         // angeheftet, kann Android den Dialog nicht zeigen: bei manueller Suche Anheften lösen.
         if (interactive && !isDeviceOwner && inLockTask()) try { stopLockTask() } catch (_: Exception) {}
-        val allowPrompt = isDeviceOwner || !inLockTask()
+        // Ohne Device Owner nur nachfragen, wenn jemand davorsteht (manuell) oder die App kaputt ist
+        val allowPrompt = isDeviceOwner || ((interactive || safeMode) && !inLockTask())
         updating = true
         try {
             updateExecutor.execute {
@@ -510,7 +538,8 @@ class MainActivity : Activity() {
         val stand = fresh?.let { "Stand " + timeSecFmt.format(Date(it.fetchedAt + it.clockOffset)) } ?: "lade …"
         val err = lastError?.let { "  ·  Verbindung gestört: $it" } ?: ""
         val weatherCredit = if (settings.weatherEnabled && weather != null) ", Wetter: Open-Meteo.com" else ""
-        footerView.text = "Daten: Wiener Linien$weatherCredit (CC BY 4.0)  ·  $stand$err"
+        val pending = Updater.pendingTag(this)?.let { "  ·  Update $it bereit (Einstellungen)" } ?: ""
+        footerView.text = "Daten: Wiener Linien$weatherCredit (CC BY 4.0)  ·  $stand$err$pending"
         footerView.setTextColor(if (lastError != null) amber else textDim)
 
         // Störungsmeldungen
@@ -528,7 +557,7 @@ class MainActivity : Activity() {
         // Tafeln nur neu aufbauen, wenn sich etwas geändert hat
         val boards = r?.boards.orEmpty()
         val walk = settings.walkMinutes
-        val sig = walk.toString() + boards.joinToString("|") { b ->
+        val sig = walk.toString() + Timetable.version() + Timetable.minuteOfDay(now) + boards.joinToString("|") { b ->
             b.rbl.toString() + b.line + b.towards + b.trafficJam + b.departures.filter { minutesUntil(it, now) >= 0 }
                 .take(3).joinToString(",") { "${minutesUntil(it, now)}${it.realtime}${it.towards}${delayMinutes(it)}" }
         } + (r == null) + stale + (lastError != null)
@@ -616,6 +645,13 @@ class MainActivity : Activity() {
                 setPadding(0, dp(sz(6f)), 0, 0)
             })
         }
+        // Busplan aus dem Fahrplan; ohne Fahrplandaten die bisherige Anzeige
+        val plan = Timetable.minutesAround(b.rbl, b.line, now)
+        if (plan != null && plan.isNotEmpty()) {
+            addPlan(p, b, plan, upcoming.firstOrNull(), now, scale, walk)
+            return p
+        }
+
         if (upcoming.isEmpty()) {
             p.addView(text(sz(22f), textDim).apply { text = "Keine Abfahrten angekündigt" },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(sz(10f)) })
@@ -667,6 +703,94 @@ class MainActivity : Activity() {
             p.addView(text(sz(14f), amber).apply { text = "Nächste Fahrt nur bis ${first.towards}" })
         }
         return p
+    }
+
+    /** Mitternacht (Wien) des Tages von [now]. */
+    private fun midnight(now: Long): Long = Calendar.getInstance(vienna).apply {
+        timeInMillis = now
+        set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+
+    /**
+     * Busplan wie am Haltestellenaushang: je Zeile eine Stunde mit ihren Minuten, ab der
+     * aktuellen Stunde. Die nächste erreichbare Fahrt ist grün hinterlegt; Vergangenes ist grau.
+     * Darüber die nächste Fahrt mit Echtzeit (Verspätung) bzw. wann man losgehen muss.
+     */
+    private fun addPlan(p: LinearLayout, b: LineBoard, plan: IntArray, next: Departure?, now: Long, scale: Float, walk: Int) {
+        fun sz(v: Float) = v * scale
+        val base = midnight(now)
+        val nowMin = Math.floorDiv(now - base, 60_000L).toInt()
+
+        // Nächste Fahrt: aus Echtzeit, sonst erste erreichbare Planzeit
+        val highlight: Int? = if (next != null) {
+            val planned = Math.floorDiv(next.planned - base, 60_000L).toInt()
+            // die Planzeit im Fahrplan suchen (±2 min Toleranz für Rundung)
+            plan.minByOrNull { kotlin.math.abs(it - planned) }?.takeIf { kotlin.math.abs(it - planned) <= 2 } ?: planned
+        } else plan.firstOrNull { it >= nowMin + walk }
+
+        // Zeile über dem Plan: nächste Fahrt mit Echtzeit
+        if (next != null) {
+            val m = minutesUntil(next, now)
+            p.addView(text(sz(19f), textMain, true).apply {
+                text = SpannableStringBuilder("Nächste: ").append(timeText(next))
+                    .append(if (m == 0) " · jetzt" else " · in " + duration(m))
+                    .append(if (!next.realtime) " (Plan)" else "")
+                setPadding(0, dp(sz(4f)), 0, 0)
+            })
+        } else if (highlight != null && walk == 0) {
+            p.addView(text(sz(19f), textMain, true).apply {
+                text = "Nächste laut Fahrplan: %02d:%02d".format((highlight / 60) % 24, highlight % 60)
+                setPadding(0, dp(sz(4f)), 0, 0)
+            })
+        }
+
+        // Stundenzeilen ab der aktuellen Stunde (bzw. der Stunde der markierten Fahrt)
+        val startHour = minOf(nowMin, highlight ?: nowMin) / 60
+        val byHour = plan.filter { it / 60 >= startHour }.groupBy { it / 60 }.toSortedMap()
+        val maxRows = when {
+            scale >= 0.95f -> 4
+            scale >= 0.7f -> 3
+            else -> 2
+        }
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(sz(6f)), 0, 0) }
+        if (byHour.isEmpty()) {
+            grid.addView(text(sz(18f), textDim).apply { text = "Heute keine Fahrten mehr laut Fahrplan" })
+        }
+        val hlBg = green
+        for ((hour, mins) in byHour.entries.take(maxRows)) {
+            val sb = SpannableStringBuilder()
+            val h = "%02d".format(hour % 24)
+            sb.append(h)
+            sb.setSpan(StyleSpan(Typeface.BOLD), 0, h.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(ForegroundColorSpan(textMain), 0, h.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.append("  │ ")
+            for (m in mins) {
+                val t = "%02d".format(m % 60)
+                val start = sb.length
+                sb.append(t)
+                val end = sb.length
+                when {
+                    m == highlight -> {
+                        sb.setSpan(android.text.style.BackgroundColorSpan(hlBg), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        sb.setSpan(ForegroundColorSpan(Color.BLACK), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        sb.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                    m < nowMin -> sb.setSpan(ForegroundColorSpan(Color.parseColor("#555555")), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    else -> sb.setSpan(ForegroundColorSpan(textMain), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                sb.append("  ")
+            }
+            grid.addView(text(sz(if (mins.size > 8) 18f else 22f), textDim).apply {
+                text = sb
+                maxLines = 2
+                typeface = Typeface.MONOSPACE
+                setPadding(0, dp(sz(2f)), 0, dp(sz(2f)))
+            })
+        }
+        p.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        if (next != null && next.towards != b.towards) {
+            p.addView(text(sz(14f), amber).apply { text = "Nächste Fahrt nur bis ${next.towards}" })
+        }
     }
 
     // ---------------------------------------------------------------- Bildschirm
@@ -929,7 +1053,7 @@ class MainActivity : Activity() {
         })
 
         box.addView(TextView(this).apply {
-            text = "Update: ${Updater.status(this@MainActivity)}"
+            text = "Update: ${Updater.status(this@MainActivity)}\nFahrplan: ${Timetable.status}"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         })
         box.addView(Button(this).apply {
@@ -973,6 +1097,7 @@ class MainActivity : Activity() {
                 settings.walkMinutes = walkWork.filterKeys { it in work.keys }
                 wakeUntil = 0L
                 nextWeatherAt = 0L
+                nextPlanAt = 0L
                 val pinChanged = settings.pinScreen != pin.isChecked
                 settings.pinScreen = pin.isChecked
                 if (pinChanged && !pin.isChecked && inLockTask()) try { stopLockTask() } catch (_: Exception) {}

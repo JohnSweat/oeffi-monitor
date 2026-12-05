@@ -42,6 +42,8 @@ if errorlevel 1 (
 
 echo Bildschirm bleibt am Ladegeraet dauerhaft an ...
 "%ADB%" shell settings put global stay_on_while_plugged_in 7
+rem Auch ohne Strom (z. B. Zeitschaltuhr aus) nicht nach kurzer Zeit abschalten
+"%ADB%" shell settings put system screen_off_timeout 2147483647
 
 echo.
 echo Haltestellen: RBL-Nummern eingeben, mit Komma getrennt (z. B. 1234,5678).

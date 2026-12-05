@@ -1,0 +1,42 @@
+name: Fahrplan aktualisieren
+
+# Erzeugt täglich fahrplan.tsv.gz aus den GTFS-Daten der Wiener Linien und legt die Datei
+# im Release „fahrplan“ ab. Die App lädt sie von dort (alle Haltepunkte, keine Auswahl).
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - tools/gen_timetable.py
+      - .github/workflows/fahrplan.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fahrplan
+  cancel-in-progress: true
+
+jobs:
+  fahrplan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Fahrplan erzeugen
+        run: python3 tools/gen_timetable.py fahrplan.tsv.gz
+
+      - name: Im Release „fahrplan“ ablegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view fahrplan >/dev/null 2>&1; then
+            gh release upload fahrplan fahrplan.tsv.gz --clobber
+          else
+            # Vorabversion: zählt nicht als „neuestes Release“, das Selbst-Update ignoriert sie
+            gh release create fahrplan fahrplan.tsv.gz --prerelease --latest=false \
+              --target "$GITHUB_SHA" --title "Fahrplandaten" \
+              --notes "Täglich erneuerte Fahrpläne aller Haltepunkte (Wiener Linien, GTFS, CC BY 4.0) für die App."
+          fi

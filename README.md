@@ -122,6 +122,17 @@ Klappt `dpm set-device-owner` nicht (Meldung „already some accounts“ oder
 - Stürzt die App mehrmals hintereinander ab, zeigt sie die Fehlermeldung und
   sucht sofort und alle 5 Minuten nach einer reparierten Version.
 
+## Busplan
+
+Jede Tafel zeigt oben die nächste Fahrt in Echtzeit (mit Verspätung) bzw. wann
+man losgehen muss, darunter den Fahrplan wie am Haltestellenaushang: je Zeile
+eine Stunde mit ihren Minuten. Die nächste erreichbare Fahrt ist grün markiert.
+
+Die Fahrplandaten erzeugt der Workflow „Fahrplan aktualisieren“ täglich aus den
+GTFS-Daten der Wiener Linien (`tools/gen_timetable.py`) und legt sie im Release
+`fahrplan` ab. Die Datei enthält alle Haltepunkte, daher verrät der Download
+nicht, welche am Tablet gewählt sind. Die App lädt sie einmal am Tag.
+
 ## Jetzt losgehen
 
 In den Einstellungen lässt sich je Haltestelle die Gehzeit eintragen („Weg“).
@@ -147,7 +158,8 @@ die App keine Abfahrten ab.
 
 Das Tablet baut nur ausgehende HTTPS-Verbindungen auf:
 `www.wienerlinien.at` (Abfahrten, alle 20 s), `api.open-meteo.com` (Wetter,
-alle 15 min), `api.github.com` und GitHub-Downloads (Updates, stündlich).
+alle 15 min), `api.github.com` und GitHub-Downloads (Updates stündlich,
+Fahrplan täglich).
 
 ## Technik
 

@@ -60,6 +60,9 @@ object Updater {
         @Suppress("DEPRECATION")
         context.packageManager.getPackageInfo(context.packageName, 0).versionCode
 
+    /** Version, die bereitliegt, aber eine Bestätigung am Tablet braucht (sonst null). */
+    fun pendingTag(context: Context): String? = prefs(context).getString("pending", null)
+
     fun status(context: Context): String = prefs(context).getString("status", null) ?: "noch nicht geprüft"
 
     fun setStatus(context: Context, s: String) {
@@ -125,6 +128,7 @@ object Updater {
             val remote = Regex("(\\d+)$").find(tag)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             val current = currentVersionCode(ctx)
             if (remote <= current) {
+                prefs(ctx).edit().remove("pending").apply()
                 setStatus(ctx, "aktuell (installiert v1.0.$current, neuestes Release $tag)")
                 return
             }
@@ -138,7 +142,11 @@ object Updater {
             }
             val owner = isDeviceOwner(ctx)
             if (!owner && !allowPrompt) {
-                setStatus(ctx, "$tag verfügbar. Bildschirm ist angeheftet, daher bitte in den Einstellungen „Jetzt nach Update suchen“ drücken.")
+                // Ohne Device Owner nicht unbeaufsichtigt den Installationsdialog öffnen: Solange er
+                // offen ist, hält nichts den Bildschirm an und das Tablet geht in den Standby.
+                setStatus(ctx, "$tag verfügbar. Zum Installieren „Jetzt nach Update suchen“ drücken " +
+                    "(ohne Rückfrage nur mit Kiosk-Modus/Device Owner).")
+                prefs(ctx).edit().putString("pending", tag).apply()
                 return
             }
 
