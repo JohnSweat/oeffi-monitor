@@ -451,6 +451,14 @@ class MainActivity : Activity() {
         return container
     }
 
+    /** „45 min“, ab einer Stunde „2 h 12 min“ bzw. „1 h“. */
+    private fun duration(minutes: Int): String {
+        if (minutes < 60) return "$minutes min"
+        val h = minutes / 60
+        val m = minutes % 60
+        return if (m == 0) "$h h" else "$h h $m min"
+    }
+
     /** Minuten bis zur Abfahrt. Bis eine Minute nach der Abfahrtszeit gilt der Bus als „jetzt“ da. */
     private fun minutesUntil(dep: Departure, now: Long): Int {
         val diff = dep.time - now
@@ -604,7 +612,7 @@ class MainActivity : Activity() {
             val leave = minutesUntil(upcoming[0], now) - walk
             val leaveAt = timeFmt.format(Date(now + leave * 60_000L))
             p.addView(text(sz(20f), if (leave <= 1) green else if (leave <= 5) amber else textDim, true).apply {
-                text = if (leave <= 1) "Jetzt losgehen!" else "In $leave min losgehen ($leaveAt)"
+                text = if (leave <= 1) "Jetzt losgehen!" else "In ${duration(leave)} losgehen ($leaveAt)"
                 setPadding(0, dp(sz(6f)), 0, 0)
             })
         }
@@ -620,12 +628,17 @@ class MainActivity : Activity() {
         val first = upcoming[0]
         val big = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         val m0 = minutesUntil(first, now)
-        big.addView(text(sz(if (m0 == 0) 46f else 66f), if (first.realtime) green else textMain, true).apply {
-            text = if (m0 == 0) "jetzt" else "$m0"
+        // Unter einer Stunde große Minutenzahl, ab einer Stunde „2 h 12 min“ (etwas kleiner, passt so in die Tafel)
+        big.addView(text(sz(if (m0 == 0) 46f else if (m0 < 60) 66f else 40f), if (first.realtime) green else textMain, true).apply {
+            text = when {
+                m0 == 0 -> "jetzt"
+                m0 < 60 -> "$m0"
+                else -> duration(m0)
+            }
             gravity = Gravity.CENTER
         })
         big.addView(text(sz(16f), textDim).apply {
-            text = SpannableStringBuilder(if (m0 == 0) "" else "min · ")
+            text = SpannableStringBuilder(if (m0 == 0 || m0 >= 60) "" else "min · ")
                 .append(timeText(first))
                 .append(if (!first.realtime) " (Plan)" else "")
             gravity = Gravity.CENTER
@@ -637,7 +650,7 @@ class MainActivity : Activity() {
         upcoming.drop(1).forEach { d ->
             val m = minutesUntil(d, now)
             rest.addView(text(sz(28f), if (d.realtime) textMain else textDim, true).apply {
-                text = "$m min"
+                text = duration(m)
             })
             rest.addView(text(sz(14f), textDim).apply {
                 text = SpannableStringBuilder(timeText(d))
