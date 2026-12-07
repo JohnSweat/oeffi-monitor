@@ -1,8 +1,34 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="MonitorTheme" parent="android:Theme.Material.NoActionBar.Fullscreen">
-        <item name="android:windowBackground">@android:color/black</item>
-        <item name="android:colorAccent">#FFE2001A</item>
+        <item name="android:windowBackground">@color/torf</item>
+        <item name="android:colorBackground">@color/torf</item>
+        <item name="android:colorAccent">@color/moos</item>
+        <item name="android:alertDialogTheme">@style/MonitorDialog</item>
         <item name="android:windowDisablePreview">true</item>
+    </style>
+
+    <!-- Einstellungen und Rückfragen: gleiche Erdtöne wie die Anzeige -->
+    <style name="MonitorDialog" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:colorBackground">@color/rinde</item>
+        <item name="android:colorAccent">@color/moos</item>
+        <item name="android:colorControlNormal">@color/stein</item>
+        <item name="android:colorControlActivated">@color/moos</item>
+        <item name="android:colorButtonNormal">@color/fuge</item>
+        <item name="android:textColorPrimary">@color/kalk</item>
+        <item name="android:textColorSecondary">@color/stein</item>
+        <item name="android:textColorHint">@color/stein</item>
+    </style>
+
+    <!-- Haltestellensuche (eigenes Fenster, kein Vollbild wegen adjustResize) -->
+    <style name="MonitorSearch" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/torf</item>
+        <item name="android:colorBackground">@color/torf</item>
+        <item name="android:colorAccent">@color/moos</item>
+        <item name="android:colorControlNormal">@color/stein</item>
+        <item name="android:colorControlActivated">@color/moos</item>
+        <item name="android:colorButtonNormal">@color/fuge</item>
+        <item name="android:textColorPrimary">@color/kalk</item>
+        <item name="android:textColorSecondary">@color/stein</item>
     </style>
 </resources>

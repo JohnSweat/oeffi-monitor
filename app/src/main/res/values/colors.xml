@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Gleiche Werte wie Palette in MonitorUi.kt -->
+<resources>
+    <color name="torf">#1C1A15</color>
+    <color name="rinde">#27241D</color>
+    <color name="fuge">#37332A</color>
+    <color name="kalk">#EAE2CF</color>
+    <color name="stein">#9A917D</color>
+    <color name="moos">#A6B77D</color>
+    <color name="ocker">#D4A04C</color>
+    <color name="ziegel">#8F4636</color>
+</resources>
