@@ -56,6 +56,15 @@ object Updater {
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
+    /**
+     * Ergebnis der letzten Prüfung: true = installierte Version ist die neueste auf GitHub.
+     * Damit kann die Einstellungsseite nach „Jetzt nach Update suchen“ sofort klar melden,
+     * dass es kein neues Update gibt.
+     */
+    @Volatile
+    var lastCheckUpToDate: Boolean = false
+        private set
+
     fun currentVersionCode(context: Context): Int =
         @Suppress("DEPRECATION")
         context.packageManager.getPackageInfo(context.packageName, 0).versionCode
@@ -110,6 +119,7 @@ object Updater {
     fun checkAndInstall(context: Context, interactive: Boolean, allowPrompt: Boolean) {
         val ctx = context.applicationContext
         val file = File(ctx.cacheDir, "update.apk")
+        lastCheckUpToDate = false
         try {
             val conn = open("https://api.github.com/repos/${BuildConfig.UPDATE_REPO}/releases/latest")
             conn.setRequestProperty("Accept", "application/vnd.github+json")
@@ -129,7 +139,9 @@ object Updater {
             val current = currentVersionCode(ctx)
             if (remote <= current) {
                 prefs(ctx).edit().remove("pending").apply()
-                setStatus(ctx, "aktuell (installiert v1.0.$current, neuestes Release $tag)")
+                setStatus(ctx, "Kein Update verfügbar: v1.0.$current ist die neueste Version " +
+                    "(neuestes Release auf GitHub: $tag)")
+                lastCheckUpToDate = true
                 return
             }
             if (!interactive && recentlyFailed(ctx, remote)) {
