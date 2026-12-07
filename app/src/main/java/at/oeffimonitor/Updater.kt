@@ -72,7 +72,68 @@ object Updater {
     /** Version, die bereitliegt, aber eine Bestätigung am Tablet braucht (sonst null). */
     fun pendingTag(context: Context): String? = prefs(context).getString("pending", null)
 
-    fun status(context: Context): String = prefs(context).getString("status", null) ?: "noch nicht geprüft"
+    fun status(context: Context): String {
+        checkInstallOutcome(context)
+        return prefs(context).getString("status", null) ?: "noch nicht geprüft"
+    }
+
+    /** Hinweis, wenn Android eine bestätigte Installation ohne Rückmeldung abbricht. */
+    const val ABORTED_HINT = "Android hat die Installation ohne Fehlermeldung abgebrochen. " +
+        "Häufigste Ursache auf älteren Tablets: Google Play Protect stürzt beim Prüfen der App ab. " +
+        "Abhilfe: Play Store öffnen → Play Protect → Einstellungen → „Apps mit Play Protect scannen“ " +
+        "ausschalten, dann erneut „Jetzt nach Update suchen“. Alternativ per USB mit install.bat installieren."
+
+    /** Nach so langer Zeit ohne Ergebnis gilt eine gestartete Installation als abgebrochen. */
+    private const val INSTALL_TIMEOUT_MS = 3 * 60_000L
+
+    /** Merkt sich eine gestartete Installation, um später zu prüfen, ob sie geklappt hat. */
+    private fun rememberInstall(context: Context, sessionId: Int, tag: String, versionCode: Int) {
+        prefs(context).edit()
+            .putInt("instSession", sessionId)
+            .putString("instTag", tag)
+            .putInt("instCode", versionCode)
+            .putLong("instAt", System.currentTimeMillis())
+            .apply()
+    }
+
+    /** Installation abgeschlossen (Erfolg oder von Android gemeldeter Fehler): nicht mehr nachverfolgen. */
+    fun clearInstall(context: Context) {
+        prefs(context).edit().remove("instSession").remove("instTag").remove("instCode").remove("instAt").apply()
+    }
+
+    /**
+     * Prüft eine gestartete Installation, für die Android (noch) kein Endergebnis gemeldet hat.
+     * - neue Version läuft bereits: Status auf „installiert“ setzen (statt „wartet auf Bestätigung“)
+     * - Installation ist weg oder hängt zu lange: als abgebrochen melden, mit Grund und Abhilfe
+     * @return die Fehlermeldung, wenn die Installation gerade eben als abgebrochen erkannt wurde
+     */
+    fun checkInstallOutcome(context: Context): String? {
+        val p = prefs(context)
+        val code = p.getInt("instCode", -1)
+        if (code < 0) return null
+        val tag = p.getString("instTag", null) ?: "Update"
+        val current = try { currentVersionCode(context) } catch (_: Exception) { return null }
+        if (current >= code) {
+            clearInstall(context)
+            setStatus(context, "$tag installiert ✓")
+            return null
+        }
+        val sessionId = p.getInt("instSession", -1)
+        val sessionAlive = try {
+            context.packageManager.packageInstaller.getSessionInfo(sessionId) != null
+        } catch (_: Exception) { false }
+        val tooOld = System.currentTimeMillis() - p.getLong("instAt", 0L) > INSTALL_TIMEOUT_MS
+        if (sessionAlive && !tooOld) return null
+        clearInstall(context)
+        if (sessionAlive) {
+            try { context.packageManager.packageInstaller.abandonSession(sessionId) } catch (_: Exception) {}
+        }
+        // Automatische Versuche erst nach der Wartezeit wieder, sonst kommt der Dialog jede Stunde
+        markFailed(context, code)
+        val msg = "$tag nicht installiert. $ABORTED_HINT"
+        setStatus(context, msg)
+        return msg
+    }
 
     fun setStatus(context: Context, s: String) {
         val time = java.text.SimpleDateFormat("dd.MM. HH:mm", java.util.Locale.GERMAN)
@@ -120,6 +181,7 @@ object Updater {
         val ctx = context.applicationContext
         val file = File(ctx.cacheDir, "update.apk")
         lastCheckUpToDate = false
+        checkInstallOutcome(ctx)
         try {
             val conn = open("https://api.github.com/repos/${BuildConfig.UPDATE_REPO}/releases/latest")
             conn.setRequestProperty("Accept", "application/vnd.github+json")
@@ -255,6 +317,7 @@ object Updater {
                     flags,
                 )
                 setStatus(ctx, "installiere $tag …")
+                rememberInstall(ctx, sessionId, tag, versionCode)
                 session.commit(pi.intentSender)
             }
         } catch (e: Exception) {
@@ -271,20 +334,25 @@ class UpdateResultReceiver : BroadcastReceiver() {
         val versionCode = intent.getIntExtra("versionCode", -1)
         when (val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                Updater.setStatus(context, "$tag wartet auf Bestätigung am Tablet")
+                Updater.setStatus(context, "$tag wartet auf Bestätigung am Tablet (INSTALLIEREN drücken)")
                 @Suppress("DEPRECATION")
                 val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
                 if (confirm != null) {
                     try {
                         context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     } catch (e: Exception) {
+                        Updater.clearInstall(context)
                         Updater.setStatus(context, "$tag: Bestätigungsdialog konnte nicht geöffnet werden")
                         Updater.markFailed(context, versionCode)
                     }
                 }
             }
-            PackageInstaller.STATUS_SUCCESS -> Updater.setStatus(context, "$tag installiert")
+            PackageInstaller.STATUS_SUCCESS -> {
+                Updater.clearInstall(context)
+                Updater.setStatus(context, "$tag installiert ✓")
+            }
             else -> {
+                Updater.clearInstall(context)
                 // Abgelehnt, Signaturkonflikt, zu wenig Speicher, …: 24 h nicht erneut versuchen
                 Updater.markFailed(context, versionCode)
                 val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""
@@ -295,8 +363,9 @@ class UpdateResultReceiver : BroadcastReceiver() {
                         msg.contains("INCOMPATIBLE", true) || msg.contains("signature", true) ->
                         ". " + Updater.WRONG_KEY_HINT
                     status == PackageInstaller.STATUS_FAILURE_STORAGE -> " (zu wenig Speicher)"
-                    status == PackageInstaller.STATUS_FAILURE_ABORTED -> " (abgebrochen)"
-                    else -> ""
+                    status == PackageInstaller.STATUS_FAILURE_ABORTED ->
+                        " (abgebrochen). Falls du INSTALLIEREN gedrückt hast: " + Updater.ABORTED_HINT
+                    else -> ". " + Updater.ABORTED_HINT
                 }
                 Updater.setStatus(
                     context,
