@@ -46,6 +46,7 @@ class MainActivity : Activity() {
         private const val UPDATE_FIRST_DELAY_MS = 2 * 60_000L
         /** Ab diesem Alter gelten die Daten als veraltet und werden nicht mehr als Abfahrten gezeigt. */
         private const val STALE_MS = 3 * 60_000L
+        private const val REQ_INSTALL = 41
         /** Unabhängig von onResume, damit Pausen den Update-Takt nicht zurücksetzen. */
         private var nextUpdateCheck = android.os.SystemClock.elapsedRealtime() + UPDATE_FIRST_DELAY_MS
     }
@@ -187,6 +188,8 @@ class MainActivity : Activity() {
         super.onResume()
         hideSystemUi()
         applyKiosk()
+        // Liegt ein geladenes Update bereit, öffnet die Anzeige den Android-Installer selbst
+        Updater.readyListener = Runnable { launchInstaller() }
         if (safeMode) return
         lastSignature = ""
         handler.removeCallbacks(ticker)
@@ -196,6 +199,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        Updater.readyListener = null
         handler.removeCallbacks(ticker)
     }
 
@@ -347,12 +351,51 @@ class MainActivity : Activity() {
 
     private fun checkForUpdate(interactive: Boolean) {
         if (Updater.isRunning()) return
+        // Schon geladen, aber noch nicht installiert: gleich den Installer öffnen
+        if (interactive && !isDeviceOwner && Updater.readyUpdate(this) != null) {
+            launchInstaller()
+            return
+        }
         // Ohne Device Owner braucht das Update eine Bestätigung am Tablet. Ist der Bildschirm
         // angeheftet, kann Android den Dialog nicht zeigen: bei manueller Suche Anheften lösen.
         if (interactive && !isDeviceOwner && inLockTask()) try { stopLockTask() } catch (_: Exception) {}
         // Ohne Device Owner nur nachfragen, wenn jemand davorsteht (manuell) oder die App kaputt ist
         val allowPrompt = isDeviceOwner || ((interactive || safeMode) && !inLockTask())
         Updater.start(this, interactive, allowPrompt)
+    }
+
+    /**
+     * Ohne Device Owner: geladene Update-APK mit dem Android-Installer öffnen. Das geschieht aus der
+     * sichtbaren Anzeige heraus, damit Android den Dialog sicher zeigt (aus dem Hintergrund
+     * gestartete Bestätigungen blieben auf dem Huawei-Tablet unsichtbar).
+     */
+    private fun launchInstaller() {
+        val (_, tag) = Updater.readyUpdate(this) ?: return
+        if (!isDeviceOwner && inLockTask()) try { stopLockTask() } catch (_: Exception) {}
+        val uri = android.net.Uri.parse("content://$packageName.updates/oeffi-monitor.apk")
+        @Suppress("DEPRECATION")
+        val intent = Intent(Intent.ACTION_INSTALL_PACKAGE)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            .putExtra(Intent.EXTRA_RETURN_RESULT, true)
+            .putExtra(Intent.EXTRA_INSTALLER_PACKAGE_NAME, packageName)
+        try {
+            startActivityForResult(intent, REQ_INSTALL)
+            Updater.markInstalling(this, Updater.readyCode(this), tag)
+            Updater.setStatus(this, "$tag: am Tablet „Installieren“ tippen")
+        } catch (e: Exception) {
+            Updater.setStatus(this, "$tag: Android-Installer ließ sich nicht öffnen (${e.javaClass.simpleName})")
+        }
+    }
+
+    @Deprecated("Activity-Ergebnis ohne AndroidX")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_INSTALL) return
+        val tag = Updater.readyUpdate(this)?.second ?: "Update"
+        val error = data?.getIntExtra("android.intent.extra.INSTALL_RESULT", 0) ?: 0
+        Updater.installerResult(this, tag, resultCode, error)
     }
 
     // ---------------------------------------------------------------- Anzeige (Aussehen in MonitorUi)

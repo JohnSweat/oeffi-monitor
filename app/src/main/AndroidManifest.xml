@@ -59,5 +59,12 @@
         <receiver
             android:name=".UpdateResultReceiver"
             android:exported="false" />
+
+        <!-- Gibt die geladene Update-APK an den Android-Installer weiter (ohne Device Owner) -->
+        <provider
+            android:name=".UpdateFileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

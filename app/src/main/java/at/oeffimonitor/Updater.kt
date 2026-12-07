@@ -191,6 +191,7 @@ object Updater {
      */
     fun onAppStart(context: Context) {
         val ctx = context.applicationContext
+        readyUpdate(ctx) // bereits installierte Update-Datei aufräumen
         val p = prefs(ctx)
         val code = p.getInt("installingCode", -1)
         if (code < 0) return
@@ -206,6 +207,15 @@ object Updater {
                 setStatus(ctx, "$tag: keine Rückmeldung vom Installer, nicht installiert. Erneut suchen.")
             }
         }
+    }
+
+    /** Installation angestoßen: nach dem Neustart der App wird das Ergebnis nachgetragen. */
+    fun markInstalling(context: Context, versionCode: Int, tag: String) {
+        prefs(context).edit()
+            .putInt("installingCode", versionCode)
+            .putString("installingTag", tag)
+            .putLong("installingAt", System.currentTimeMillis())
+            .apply()
     }
 
     /** Abschluss der Installation (Erfolg oder Fehlschlag) vermerken. */
@@ -340,7 +350,27 @@ object Updater {
             }
 
             if (runId != id) return // inzwischen abgebrochen
-            install(ctx, file, tag, archiveCode) { status(it) }
+            if (owner) {
+                install(ctx, file, tag, archiveCode) { status(it) }
+            } else {
+                // Ohne Device Owner: APK bereitlegen, die Anzeige öffnet den Android-Installer
+                // selbst im Vordergrund (zuverlässiger als der Bestätigungsdialog einer
+                // PackageInstaller-Sitzung, der z. B. auf Huawei/Android 7 nicht erscheint).
+                abandonOwnSessions(ctx)
+                val ready = readyFile(ctx)
+                ready.parentFile?.mkdirs()
+                ready.delete()
+                if (!file.renameTo(ready)) file.copyTo(ready, overwrite = true)
+                prefs(ctx).edit()
+                    .putInt("readyCode", archiveCode)
+                    .putString("readyTag", tag)
+                    .remove("pending")
+                    .apply()
+                status("$tag geladen. Android-Installation wird geöffnet …")
+                val listener = readyListener
+                if (listener != null) mainHandler.post(listener)
+                else status("$tag geladen. Zum Installieren „Jetzt nach Update suchen“ drücken.")
+            }
         } catch (e: Exception) {
             status(errorText(e))
         } finally {
@@ -357,13 +387,57 @@ object Updater {
         else -> "Fehler: ${e.javaClass.simpleName} ${e.message ?: ""}"
     }.take(160)
 
-    private fun install(ctx: Context, file: File, tag: String, versionCode: Int, status: (String) -> Unit) {
+    /** Liegen gebliebene eigene Sitzungen (z. B. nie bestätigte) aufräumen, sonst erreicht ein Dauerbetrieb irgendwann das Sitzungs-Limit. */
+    private fun abandonOwnSessions(ctx: Context) {
         val installer = ctx.packageManager.packageInstaller
-        // Liegen gebliebene eigene Sitzungen (z. B. nie bestätigte) aufräumen,
-        // sonst erreicht ein Dauerbetrieb irgendwann das Sitzungs-Limit.
         for (old in installer.mySessions) {
             try { installer.abandonSession(old.sessionId) } catch (_: Exception) {}
         }
+    }
+
+    // ------------------------------------------------ Installation ohne Device Owner
+
+    /**
+     * Wird aufgerufen (Haupt-Thread), sobald eine geprüfte APK zur Installation bereitliegt.
+     * Setzt die Anzeige, solange sie im Vordergrund ist.
+     */
+    @Volatile var readyListener: Runnable? = null
+
+    fun readyFile(context: Context) = File(context.filesDir, "update/oeffi-monitor.apk")
+
+    /** Bereitliegendes, neueres Update als (Datei, Tag) oder null. Veraltete Dateien werden entfernt. */
+    fun readyUpdate(context: Context): Pair<File, String>? {
+        val ctx = context.applicationContext
+        val p = prefs(ctx)
+        val file = readyFile(ctx)
+        val code = p.getInt("readyCode", -1)
+        val current = try { currentVersionCode(ctx) } catch (_: Exception) { Int.MAX_VALUE }
+        if (code > current && file.exists()) return file to (p.getString("readyTag", null) ?: "v1.0.$code")
+        if (code >= 0 || file.exists()) {
+            file.delete()
+            p.edit().remove("readyCode").remove("readyTag").apply()
+        }
+        return null
+    }
+
+    fun readyCode(context: Context): Int = prefs(context).getInt("readyCode", -1)
+
+    /** Ergebnis des Android-Installers (ohne Device Owner). Bei Erfolg wird die App vorher beendet. */
+    fun installerResult(context: Context, tag: String, resultCode: Int, error: Int) {
+        installFinished(context)
+        when (resultCode) {
+            android.app.Activity.RESULT_OK -> setStatus(context, "$tag installiert")
+            android.app.Activity.RESULT_CANCELED -> setStatus(context, "$tag: Installation abgebrochen. " +
+                "Falls Android „Installation blockiert“ meldete: in den Android-Einstellungen unter " +
+                "Sicherheit „Unbekannte Quellen“ erlauben und erneut suchen.")
+            else -> setStatus(context, "$tag nicht installiert (Fehler $error)" +
+                if (error == -7 || error == -104) ". $WRONG_KEY_HINT" else "")
+        }
+    }
+
+    private fun install(ctx: Context, file: File, tag: String, versionCode: Int, status: (String) -> Unit) {
+        val installer = ctx.packageManager.packageInstaller
+        abandonOwnSessions(ctx)
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         params.setAppPackageName(ctx.packageName)
         params.setSize(file.length())
@@ -385,11 +459,7 @@ object Updater {
                 )
                 status(if (isDeviceOwner(ctx)) "installiere $tag … (die Anzeige startet danach neu)"
                     else "installiere $tag … (gleich am Tablet bestätigen)")
-                prefs(ctx).edit()
-                    .putInt("installingCode", versionCode)
-                    .putString("installingTag", tag)
-                    .putLong("installingAt", System.currentTimeMillis())
-                    .apply()
+                markInstalling(ctx, versionCode, tag)
                 session.commit(pi.intentSender)
             }
         } catch (e: Exception) {
@@ -448,4 +518,40 @@ class UpdateResultReceiver : BroadcastReceiver() {
             }
         }
     }
+}
+
+/**
+ * Stellt die bereitliegende Update-APK dem Android-Installer zur Verfügung (ab Android 7 sind
+ * file://-Adressen verboten). Nicht exportiert: Zugriff nur über die beim Start erteilte Leseerlaubnis.
+ */
+class UpdateFileProvider : android.content.ContentProvider() {
+    override fun onCreate() = true
+
+    private fun file(uri: android.net.Uri): File? {
+        val ctx = context ?: return null
+        return if (uri.lastPathSegment == "oeffi-monitor.apk") Updater.readyFile(ctx) else null
+    }
+
+    override fun getType(uri: android.net.Uri) = "application/vnd.android.package-archive"
+
+    override fun openFile(uri: android.net.Uri, mode: String): android.os.ParcelFileDescriptor {
+        val f = file(uri)?.takeIf { it.exists() } ?: throw java.io.FileNotFoundException(uri.toString())
+        return android.os.ParcelFileDescriptor.open(f, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+
+    override fun query(
+        uri: android.net.Uri, projection: Array<out String>?, selection: String?,
+        selectionArgs: Array<out String>?, sortOrder: String?,
+    ): android.database.Cursor? {
+        val f = file(uri)?.takeIf { it.exists() } ?: return null
+        val cols = arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE)
+        return android.database.MatrixCursor(cols, 1).apply { addRow(arrayOf<Any>(f.name, f.length())) }
+    }
+
+    override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri? = null
+    override fun delete(uri: android.net.Uri, selection: String?, selectionArgs: Array<out String>?) = 0
+    override fun update(
+        uri: android.net.Uri, values: android.content.ContentValues?, selection: String?,
+        selectionArgs: Array<out String>?,
+    ) = 0
 }
