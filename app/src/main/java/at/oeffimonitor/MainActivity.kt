@@ -184,10 +184,25 @@ class MainActivity : Activity() {
         nextPlanAt = 0L
     }
 
+    /** Nach dem Android-Installationsdialog prüfen, ob die Installation still abgebrochen wurde. */
+    private val installCheck = Runnable {
+        if (isFinishing || isDestroyed) return@Runnable
+        val msg = Updater.checkInstallOutcome(this) ?: return@Runnable
+        AlertDialog.Builder(this, R.style.MonitorDialog)
+            .setTitle("Update nicht installiert")
+            .setMessage(msg)
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
     override fun onResume() {
         super.onResume()
         hideSystemUi()
         applyKiosk()
+        // Kurz warten: Android braucht nach „INSTALLIEREN“ ein paar Sekunden, bevor das Ergebnis feststeht
+        handler.removeCallbacks(installCheck)
+        handler.postDelayed(installCheck, 15_000L)
+        handler.postDelayed(installCheck, 4 * 60_000L)
         if (safeMode) return
         lastSignature = ""
         handler.removeCallbacks(ticker)
@@ -198,6 +213,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         handler.removeCallbacks(ticker)
+        handler.removeCallbacks(installCheck)
     }
 
     override fun onDestroy() {
@@ -689,6 +705,14 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         }
         updateBox.addView(statusView)
+        // Statuszeile live nachführen (z. B. Ergebnis der Installation), solange die Einstellungen offen sind
+        val updaterPrefs = getSharedPreferences("updater", Context.MODE_PRIVATE)
+        val statusListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "status") handler.post {
+                statusView.text = "Update: ${Updater.status(this@MainActivity)}\nFahrplan: ${Timetable.status}"
+            }
+        }
+        updaterPrefs.registerOnSharedPreferenceChangeListener(statusListener)
         // Ergebnis der manuellen Suche direkt hier anzeigen, nicht erst beim nächsten Öffnen
         val updateResult = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
@@ -705,10 +729,22 @@ class MainActivity : Activity() {
                     button.isEnabled = true
                     button.text = "Jetzt nach Update suchen"
                     val upToDate = Updater.lastCheckUpToDate
-                    val title = if (upToDate) "Kein Update verfügbar" else "Update-Suche"
-                    val msg = if (upToDate)
-                        "✓ Du hast bereits die neueste Version ($version). Es gibt kein neues Update."
-                    else Updater.status(this@MainActivity)
+                    val status = Updater.status(this@MainActivity)
+                    val installing = Updater.checkInstallOutcome(this@MainActivity) == null &&
+                        (status.contains("installiere") || status.contains("wartet auf Bestätigung"))
+                    val title = when {
+                        upToDate -> "Kein Update verfügbar"
+                        installing -> "Update gefunden"
+                        else -> "Update-Suche"
+                    }
+                    val msg = when {
+                        upToDate -> "✓ Du hast bereits die neueste Version ($version). Es gibt kein neues Update."
+                        installing -> "Eine neue Version wird installiert. Android fragt gleich nach: bitte " +
+                            "INSTALLIEREN drücken. Danach startet die App mit der neuen Version neu.\n\n" +
+                            "Kommt die App danach nicht neu und steht hier weiterhin die alte Version, " +
+                            "meldet sie den Grund nach ein paar Sekunden."
+                        else -> status
+                    }
                     updateResult.text = msg
                     updateResult.visibility = View.VISIBLE
                     // Ergebnis zusätzlich als eigenes Fenster zeigen, damit es nicht übersehen wird.
@@ -781,7 +817,10 @@ class MainActivity : Activity() {
             }
         }
         dialog = builder.create()
-        dialog.setOnDismissListener { hideSystemUi() }
+        dialog.setOnDismissListener {
+            updaterPrefs.unregisterOnSharedPreferenceChangeListener(statusListener)
+            hideSystemUi()
+        }
         dialog.show()
     }
 

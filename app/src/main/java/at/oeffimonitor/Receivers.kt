@@ -22,6 +22,10 @@ class BootReceiver : BroadcastReceiver() {
         if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
             // Neue Version: Absturz-Zähler zurücksetzen, damit sie nicht im Sicherheitsmodus startet
             context.getSharedPreferences("crash", Context.MODE_PRIVATE).edit().putInt("count", 0).commit()
+            // Update hat geklappt: alten Zwischenstand („wartet auf Bestätigung“) ersetzen
+            Updater.clearInstall(context)
+            val name = try { context.packageManager.getPackageInfo(context.packageName, 0).versionName } catch (_: Exception) { null }
+            Updater.setStatus(context, "v${name ?: "?"} installiert ✓")
         }
         val start = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
