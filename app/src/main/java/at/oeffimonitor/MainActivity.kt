@@ -557,6 +557,11 @@ class MainActivity : Activity() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad / 2, pad, 0) }
         fun label(s: String) = TextView(this).apply { text = s; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setPadding(0, dp(12f), 0, dp(4f)) }
 
+        // Version und Update-Suche ganz oben, damit man sie ohne Scrollen findet
+        val updateBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(updateBox)
+        updateBox.addView(label("Version & Updates"))
+
         // Arbeitskopie der Auswahl; gespeichert wird erst mit „Speichern“
         val work = LinkedHashMap<Int, Set<String>>(settings.selection)
         box.addView(label("Haltestellen (Reihenfolge = Reihenfolge der Tafeln)"))
@@ -673,7 +678,7 @@ class MainActivity : Activity() {
             false -> "NICHT Release-signiert, keine Updates möglich"
             null -> "Signatur unbekannt"
         }
-        box.addView(TextView(this).apply {
+        updateBox.addView(TextView(this).apply {
             text = "Version $version  ·  Android ${Build.VERSION.RELEASE}  ·  $signed  ·  " +
                 (if (isDeviceOwner) "Device Owner (Updates ohne Rückfrage)" else "kein Device Owner (Updates mit Rückfrage)")
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -683,14 +688,14 @@ class MainActivity : Activity() {
             text = "Update: ${Updater.status(this@MainActivity)}\nFahrplan: ${Timetable.status}"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         }
-        box.addView(statusView)
+        updateBox.addView(statusView)
         // Ergebnis der manuellen Suche direkt hier anzeigen, nicht erst beim nächsten Öffnen
         val updateResult = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(typeface, Typeface.BOLD)
             visibility = View.GONE
         }
-        box.addView(Button(this).apply {
+        updateBox.addView(Button(this).apply {
             text = "Jetzt nach Update suchen"
             setOnClickListener {
                 val button = this
@@ -706,7 +711,6 @@ class MainActivity : Activity() {
                     else Updater.status(this@MainActivity)
                     updateResult.text = msg
                     updateResult.visibility = View.VISIBLE
-                    // Die Zeile unter dem Button liegt oft außerhalb des sichtbaren Bereichs:
                     // Ergebnis zusätzlich als eigenes Fenster zeigen, damit es nicht übersehen wird.
                     AlertDialog.Builder(this@MainActivity, R.style.MonitorDialog)
                         .setTitle(title)
@@ -723,7 +727,7 @@ class MainActivity : Activity() {
                 }
             }
         })
-        box.addView(updateResult)
+        updateBox.addView(updateResult)
 
         var dialog: AlertDialog? = null
         if (owner) {
