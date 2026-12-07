@@ -347,8 +347,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun checkForUpdate(interactive: Boolean) {
-        if (updating || updateExecutor.isShutdown) return
+    /**
+     * @param onDone läuft nach der Prüfung im UI-Thread (nur wenn die Prüfung tatsächlich gestartet wurde)
+     * @return false, wenn schon eine Prüfung läuft und keine neue gestartet wurde
+     */
+    private fun checkForUpdate(interactive: Boolean, onDone: (() -> Unit)? = null): Boolean {
+        if (updating || updateExecutor.isShutdown) return false
         // Ohne Device Owner braucht das Update eine Bestätigung am Tablet. Ist der Bildschirm
         // angeheftet, kann Android den Dialog nicht zeigen: bei manueller Suche Anheften lösen.
         if (interactive && !isDeviceOwner && inLockTask()) try { stopLockTask() } catch (_: Exception) {}
@@ -357,11 +361,16 @@ class MainActivity : Activity() {
         updating = true
         try {
             updateExecutor.execute {
-                try { Updater.checkAndInstall(this, interactive, allowPrompt) } finally { updating = false }
+                try { Updater.checkAndInstall(this, interactive, allowPrompt) } finally {
+                    updating = false
+                    if (onDone != null) handler.post { if (!isFinishing && !isDestroyed) onDone() }
+                }
             }
         } catch (_: RejectedExecutionException) {
             updating = false
+            return false
         }
+        return true
     }
 
     // ---------------------------------------------------------------- Anzeige (Aussehen in MonitorUi)
@@ -670,18 +679,41 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         })
 
-        box.addView(TextView(this).apply {
+        val statusView = TextView(this).apply {
             text = "Update: ${Updater.status(this@MainActivity)}\nFahrplan: ${Timetable.status}"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        })
+        }
+        box.addView(statusView)
+        // Ergebnis der manuellen Suche direkt hier anzeigen, nicht erst beim nächsten Öffnen
+        val updateResult = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(typeface, Typeface.BOLD)
+            visibility = View.GONE
+        }
         box.addView(Button(this).apply {
             text = "Jetzt nach Update suchen"
             setOnClickListener {
-                checkForUpdate(interactive = true)
-                text = "Suche läuft … (Status beim nächsten Öffnen)"
-                isEnabled = false
+                val button = this
+                updateResult.visibility = View.GONE
+                val started = checkForUpdate(interactive = true) {
+                    statusView.text = "Update: ${Updater.status(this@MainActivity)}\nFahrplan: ${Timetable.status}"
+                    button.isEnabled = true
+                    button.text = "Jetzt nach Update suchen"
+                    if (Updater.lastCheckUpToDate) {
+                        updateResult.text = "✓ Kein neues Update: Du hast bereits die neueste Version ($version)."
+                        updateResult.visibility = View.VISIBLE
+                    }
+                }
+                if (started) {
+                    text = "Suche läuft …"
+                    isEnabled = false
+                } else {
+                    updateResult.text = "Es läuft bereits eine Update-Prüfung, bitte gleich nochmal versuchen."
+                    updateResult.visibility = View.VISIBLE
+                }
             }
         })
+        box.addView(updateResult)
 
         var dialog: AlertDialog? = null
         if (owner) {
