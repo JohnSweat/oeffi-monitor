@@ -9,21 +9,14 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
 import android.text.InputType
-import android.text.SpannableString
-import android.text.SpannableStringBuilder
-import android.text.Spanned
 import android.text.TextWatcher
-import android.text.style.ForegroundColorSpan
-import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -34,7 +27,6 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.NumberPicker
 import android.widget.ScrollView
@@ -67,15 +59,7 @@ class MainActivity : Activity() {
     @Volatile private var updating = false
     private lateinit var settings: Settings
 
-    private lateinit var clockView: TextView
-    private lateinit var dateView: TextView
-    private lateinit var grid: LinearLayout
-    private lateinit var infoView: TextView
-    private lateinit var footerView: TextView
-    private lateinit var weatherTemp: TextView
-    private lateinit var weatherOutlook: TextView
-    private lateinit var nightOverlay: View
-    private lateinit var batteryView: TextView
+    private lateinit var ui: MonitorUi
 
     @Volatile private var weather: WeatherNow? = null
     @Volatile private var weatherLoading = false
@@ -98,15 +82,6 @@ class MainActivity : Activity() {
     private val localeAt = Locale("de", "AT")
     private val timeFmt = SimpleDateFormat("HH:mm", localeAt).apply { timeZone = vienna }
     private val timeSecFmt = SimpleDateFormat("HH:mm:ss", localeAt).apply { timeZone = vienna }
-    private val dateFmt = SimpleDateFormat("EEEE, d. MMMM", localeAt).apply { timeZone = vienna }
-
-    // Farben
-    private val wlRed = Color.parseColor("#E2001A")
-    private val panelBg = Color.parseColor("#161616")
-    private val textMain = Color.WHITE
-    private val textDim = Color.parseColor("#9A9A9A")
-    private val amber = Color.parseColor("#FFB300")
-    private val green = Color.parseColor("#7CDB6B")
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -142,8 +117,8 @@ class MainActivity : Activity() {
     private fun startSafeMode() {
         val msg = getSharedPreferences("crash", Context.MODE_PRIVATE).getString("msg", "") ?: ""
         val view = TextView(this).apply {
-            setBackgroundColor(Color.BLACK)
-            setTextColor(amber)
+            setBackgroundColor(Palette.torf)
+            setTextColor(Palette.ocker)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             gravity = Gravity.CENTER
             setPadding(dp(24f), dp(24f), dp(24f), dp(24f))
@@ -176,7 +151,8 @@ class MainActivity : Activity() {
             startSafeMode()
             return
         }
-        setContentView(buildLayout())
+        ui = MonitorUi(this, Fonts.load(assets))
+        setContentView(ui.build(onLongPressHeader = { showSettings() }, onNightTap = { wakeUp() }))
         // Nur beim echten Start: Baut Android die Activity neu auf (z. B. Schriftgröße/Sprache
         // geändert), käme sonst das ursprüngliche Start-Intent von install.bat erneut und würde
         // die inzwischen am Tablet geänderten Haltestellen überschreiben.
@@ -257,8 +233,7 @@ class MainActivity : Activity() {
 
     private fun onTick() {
         val now = System.currentTimeMillis() + (result?.clockOffset ?: 0L)
-        clockView.text = timeFmt.format(Date(now))
-        dateView.text = dateFmt.format(Date(now))
+        ui.showClock(now)
 
         // Im Nachtmodus (Zeitfenster) keine Abfragen: spart Daten und schont die API
         if (tick % Settings.REFRESH_SECONDS == 0 && !(isDark && nightWindowNow())) refresh()
@@ -345,14 +320,7 @@ class MainActivity : Activity() {
 
     private fun renderWeather() {
         val w = weather?.takeIf { settings.weatherEnabled && System.currentTimeMillis() - it.fetchedAt < 2 * 60 * 60_000L }
-        if (w == null) {
-            weatherTemp.text = ""
-            weatherOutlook.text = ""
-            return
-        }
-        weatherTemp.text = String.format(Locale.GERMAN, "%.0f°", w.temperature) + if (w.description.isNotEmpty()) " " + w.description else ""
-        weatherOutlook.text = w.outlook
-        weatherOutlook.setTextColor(if (w.wetSoon) amber else textDim)
+        ui.showWeather(w)
     }
 
     /** Läuft im Hintergrund-Thread. */
@@ -396,136 +364,12 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------------- Layout
+    // ---------------------------------------------------------------- Anzeige (Aussehen in MonitorUi)
 
     private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
 
-    private fun text(size: Float, color: Int = textMain, bold: Boolean = false): TextView = TextView(this).apply {
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
-        setTextColor(color)
-        typeface = if (bold) Typeface.create("sans-serif-condensed", Typeface.BOLD) else Typeface.create("sans-serif-condensed", Typeface.NORMAL)
-        includeFontPadding = false
-        maxLines = 1
-        ellipsize = android.text.TextUtils.TruncateAt.END
-    }
-
-    private fun rounded(color: Int, radiusDp: Float) = GradientDrawable().apply {
-        setColor(color)
-        cornerRadius = dp(radiusDp).toFloat()
-    }
-
-    private fun buildLayout(): View {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-            setPadding(dp(14f), dp(10f), dp(14f), dp(6f))
-        }
-
-        // Kopfzeile: Uhr links, Wochentag und Datum groß in der Mitte.
-        // Langes Drücken irgendwo auf die Kopfzeile öffnet die Einstellungen.
-        val header = FrameLayout(this).apply {
-            isLongClickable = true
-            setOnLongClickListener { showSettings(); true }
-        }
-        clockView = text(44f, textMain, true)
-        dateView = text(30f, textMain, true).apply { gravity = Gravity.CENTER }
-        header.addView(clockView, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
-        header.addView(dateView, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
-        // Wetter rechts
-        val weatherBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
-        weatherTemp = text(24f, textMain, true).apply { gravity = Gravity.END }
-        weatherOutlook = text(15f, textDim).apply { gravity = Gravity.END }
-        weatherBox.addView(weatherTemp)
-        weatherBox.addView(weatherOutlook)
-        header.addView(weatherBox, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
-        root.addView(header)
-
-        grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8f) })
-
-        infoView = text(17f, Color.BLACK).apply {
-            maxLines = 3
-            background = rounded(amber, 8f)
-            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
-            visibility = View.GONE
-        }
-        root.addView(infoView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8f) })
-
-        // Fußzeile: Quelle/Stand links, Akku rechts
-        val footer = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        footerView = text(12f, textDim).apply { maxLines = 1 }
-        batteryView = text(13f, textDim).apply { gravity = Gravity.END }
-        footer.addView(footerView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        footer.addView(batteryView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(12f) })
-        root.addView(footer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4f) })
-
-        // Nachtmodus: schwarze Fläche über allem. Antippen zeigt die Anzeige für 2 Minuten.
-        val container = FrameLayout(this)
-        container.addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        nightOverlay = TextView(this).apply {
-            setBackgroundColor(Color.BLACK)
-            setTextColor(Color.parseColor("#262626"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            gravity = Gravity.CENTER
-            text = "Nachtmodus · antippen zum Anzeigen"
-            visibility = View.GONE
-            isClickable = true
-            setOnClickListener { wakeUp() }
-        }
-        container.addView(nightOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        return container
-    }
-
-    /** „45 min“, ab einer Stunde „2 h 12 min“ bzw. „1 h“. */
-    private fun duration(minutes: Int): String {
-        if (minutes < 60) return "$minutes min"
-        val h = minutes / 60
-        val m = minutes % 60
-        return if (m == 0) "$h h" else "$h h $m min"
-    }
-
-    /** Minuten bis zur Abfahrt. Bis eine Minute nach der Abfahrtszeit gilt der Bus als „jetzt“ da. */
-    private fun minutesUntil(dep: Departure, now: Long): Int {
-        val diff = dep.time - now
-        return if (diff > -60_000L && diff < 60_000L) 0 else diff.floorDiv(60_000L).toInt()
-    }
-
-    /** Verspätung in ganzen Minuten (Echtzeit gegenüber Fahrplan), 0 wenn pünktlich oder ohne Echtzeit. */
-    private fun delayMinutes(d: Departure): Int {
-        if (!d.realtime) return 0
-        // Aus den angezeigten Uhrzeiten (auf volle Minuten abgeschnitten) rechnen, damit
-        // „15:35 +1 15:36“ stimmt und nicht aus Sekunden gerundet „+2“ daneben steht.
-        return (d.time.floorDiv(60_000L) - d.planned.floorDiv(60_000L)).toInt()
-    }
-
-    /** " +3" in Orange für Verspätungen ab 2 Minuten, " −2" für verfrühte Abfahrten. */
-    /**
-     * Abfahrtszeit. Pünktlich: „15:35“. Verspätet: Plan, Verspätung, neue Zeit, z. B. „15:35 +3 15:38“.
-     */
-    private fun timeText(d: Departure): CharSequence {
-        val delay = delayText(d)
-        if (delay.isEmpty()) return timeFmt.format(Date(d.time))
-        val newTime = " " + timeFmt.format(Date(d.time))
-        return SpannableStringBuilder(timeFmt.format(Date(d.planned)))
-            .append(delay)
-            .append(SpannableString(newTime).apply {
-                setSpan(ForegroundColorSpan(textMain), 0, newTime.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                setSpan(StyleSpan(Typeface.BOLD), 0, newTime.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            })
-    }
-
-    private fun delayText(d: Departure): CharSequence {
-        val m = delayMinutes(d)
-        if (m in -1..1) return ""
-        val txt = if (m > 0) " +$m" else " −${-m}"
-        return SpannableString(txt).apply {
-            setSpan(ForegroundColorSpan(if (m > 0) amber else green), 0, txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            setSpan(StyleSpan(Typeface.BOLD), 0, txt.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
-    }
+    private fun minutesUntil(dep: Departure, now: Long) = MonitorUi.minutesUntil(dep, now)
+    private fun delayMinutes(d: Departure) = MonitorUi.delayMinutes(d)
 
     private fun render() {
         val fresh = result
@@ -534,25 +378,15 @@ class MainActivity : Activity() {
         val stale = fresh != null && System.currentTimeMillis() - fresh.fetchedAt > STALE_MS
         val r = if (stale) null else fresh
 
-        // Footer: Quelle (CC BY verlangt Namensnennung) + Stand / Fehler
+        // Fußzeile: Quelle (CC BY verlangt Namensnennung) + Stand / Fehler
         val stand = fresh?.let { "Stand " + timeSecFmt.format(Date(it.fetchedAt + it.clockOffset)) } ?: "lade …"
-        val err = lastError?.let { "  ·  Verbindung gestört: $it" } ?: ""
+        val err = lastError?.let { "      Verbindung gestört: $it" } ?: ""
         val weatherCredit = if (settings.weatherEnabled && weather != null) ", Wetter: Open-Meteo.com" else ""
-        val pending = Updater.pendingTag(this)?.let { "  ·  Update $it bereit (Einstellungen)" } ?: ""
-        footerView.text = "Daten: Wiener Linien$weatherCredit (CC BY 4.0)  ·  $stand$err$pending"
-        footerView.setTextColor(if (lastError != null) amber else textDim)
+        val pending = Updater.pendingTag(this)?.let { "      Update $it bereit (Einstellungen)" } ?: ""
+        ui.showFooter("Daten: Wiener Linien$weatherCredit (CC BY 4.0), $stand$err$pending", warn = lastError != null)
 
         // Störungsmeldungen
-        val infos = r?.trafficInfos.orEmpty()
-        if (infos.isEmpty()) {
-            infoView.visibility = View.GONE
-        } else {
-            infoView.visibility = View.VISIBLE
-            infoView.text = infos.joinToString("   ·   ") { ti ->
-                val lines = if (ti.lines.isNotEmpty()) ti.lines.joinToString(", ") + ": " else ""
-                "⚠ $lines${ti.title}" + if (ti.description.isNotEmpty()) " – ${ti.description}" else ""
-            }
-        }
+        ui.showInfos(r?.trafficInfos.orEmpty())
 
         // Tafeln nur neu aufbauen, wenn sich etwas geändert hat
         val boards = r?.boards.orEmpty()
@@ -564,233 +398,18 @@ class MainActivity : Activity() {
         if (sig == lastSignature) return
         lastSignature = sig
 
-        grid.removeAllViews()
         if (boards.isEmpty()) {
-            val msg = when {
-                settings.rbls.isEmpty() -> "Noch keine Haltestellen ausgewählt.\nLange auf die Kopfzeile drücken und Haltestellen suchen."
+            ui.showMessage(when {
+                settings.rbls.isEmpty() -> "Noch keine Haltestellen ausgewählt.\nLange auf die Uhr drücken, um Haltestellen zu suchen."
                 stale -> "Keine aktuellen Daten seit " + timeFmt.format(Date(fresh!!.fetchedAt + fresh.clockOffset)) +
                     ".\nNeuer Versuch läuft automatisch."
                 r == null && lastError != null -> "Keine Verbindung zu den Wiener Linien.\nNeuer Versuch läuft automatisch."
                 r == null -> "Lade Abfahrten …"
                 else -> "Derzeit keine Abfahrten."
-            }
-            grid.addView(text(30f, textDim).apply { this.text = msg; maxLines = 3; gravity = Gravity.CENTER },
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            })
             return
         }
-
-        // Viele Tafeln (jede Linie/Richtung je Haltepunkt ist eine eigene) passen sonst nicht auf
-        // ein kleines Tablet: ab 5 Tafeln drei Spalten, ab der dritten Zeile kleinere Schrift.
-        val cols = when {
-            boards.size == 1 -> 1
-            boards.size <= 4 -> 2
-            else -> 3
-        }
-        val rows = (boards.size + cols - 1) / cols
-        val scale = (if (rows <= 2) 1f else 2f / rows).coerceAtLeast(0.45f) * (if (cols == 3) 0.85f else 1f)
-        val maxDeps = if (rows >= 3) 2 else 3
-        val gap = dp(10f * scale)
-        boards.chunked(cols).forEach { rowBoards ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            rowBoards.forEachIndexed { i, b ->
-                row.addView(panel(b, now, scale, maxDeps, walk[b.rbl] ?: 0), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                    if (i > 0) leftMargin = gap
-                })
-            }
-            // leere Zellen auffüllen, damit Spalten gleich breit bleiben
-            repeat(cols - rowBoards.size) {
-                row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = gap })
-            }
-            grid.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                if (grid.childCount > 0) topMargin = gap
-            })
-        }
-    }
-
-    /**
-     * @param scale Faktor für Schriftgrößen und Abstände (1 = volle Größe)
-     * @param maxDeps wie viele Abfahrten je Tafel gezeigt werden
-     */
-    private fun panel(b: LineBoard, now: Long, scale: Float, maxDeps: Int, walk: Int): View {
-        fun sz(v: Float) = v * scale
-        val p = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(panelBg, sz(14f))
-            setPadding(dp(sz(14f)), dp(sz(10f)), dp(sz(14f)), dp(sz(10f)))
-        }
-
-        // Kopf: Linien-Badge + Haltestelle + Richtung
-        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        head.addView(text(sz(26f), Color.WHITE, true).apply {
-            text = b.line
-            background = rounded(wlRed, sz(6f))
-            setPadding(dp(sz(10f)), dp(sz(4f)), dp(sz(10f)), dp(sz(4f)))
-        })
-        val names = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(sz(12f)), 0, 0, 0) }
-        names.addView(text(sz(24f), textMain, true).apply { text = "→ ${b.towards}" })
-        names.addView(text(sz(15f), textDim).apply {
-            text = "ab ${b.stopTitle}" + if (b.trafficJam) "   ·   Stau gemeldet" else ""
-            if (b.trafficJam) setTextColor(amber)
-        })
-        head.addView(names, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        p.addView(head)
-
-        // Mit Gehzeit: nur Abfahrten, die man zu Fuß noch erreicht
-        val upcoming = b.departures.filter { minutesUntil(it, now) >= maxOf(0, walk) }.take(maxDeps)
-        if (walk > 0 && upcoming.isNotEmpty()) {
-            val leave = minutesUntil(upcoming[0], now) - walk
-            val leaveAt = timeFmt.format(Date(now + leave * 60_000L))
-            p.addView(text(sz(20f), if (leave <= 1) green else if (leave <= 5) amber else textDim, true).apply {
-                text = if (leave <= 1) "Jetzt losgehen!" else "In ${duration(leave)} losgehen ($leaveAt)"
-                setPadding(0, dp(sz(6f)), 0, 0)
-            })
-        }
-        // Busplan aus dem Fahrplan; ohne Fahrplandaten die bisherige Anzeige
-        val plan = Timetable.minutesAround(b.rbl, b.line, now)
-        if (plan != null && plan.isNotEmpty()) {
-            addPlan(p, b, plan, upcoming.firstOrNull(), now, scale, walk)
-            return p
-        }
-
-        if (upcoming.isEmpty()) {
-            p.addView(text(sz(22f), textDim).apply { text = "Keine Abfahrten angekündigt" },
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(sz(10f)) })
-            return p
-        }
-
-        val body = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-
-        // Nächste Abfahrt groß
-        val first = upcoming[0]
-        val big = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
-        val m0 = minutesUntil(first, now)
-        // Unter einer Stunde große Minutenzahl, ab einer Stunde „2 h 12 min“ (etwas kleiner, passt so in die Tafel)
-        big.addView(text(sz(if (m0 == 0) 46f else if (m0 < 60) 66f else 40f), if (first.realtime) green else textMain, true).apply {
-            text = when {
-                m0 == 0 -> "jetzt"
-                m0 < 60 -> "$m0"
-                else -> duration(m0)
-            }
-            gravity = Gravity.CENTER
-        })
-        big.addView(text(sz(16f), textDim).apply {
-            text = SpannableStringBuilder(if (m0 == 0 || m0 >= 60) "" else "min · ")
-                .append(timeText(first))
-                .append(if (!first.realtime) " (Plan)" else "")
-            gravity = Gravity.CENTER
-        })
-        body.addView(big, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        // Danach kleiner
-        val rest = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL }
-        upcoming.drop(1).forEach { d ->
-            val m = minutesUntil(d, now)
-            rest.addView(text(sz(28f), if (d.realtime) textMain else textDim, true).apply {
-                text = duration(m)
-            })
-            rest.addView(text(sz(14f), textDim).apply {
-                text = SpannableStringBuilder(timeText(d))
-                    .append(if (d.towards != b.towards) "  → ${d.towards}" else "")
-                    .append(if (!d.realtime) " (Plan)" else "")
-                setPadding(0, 0, 0, dp(sz(6f)))
-            })
-        }
-        body.addView(rest, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f))
-        p.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(sz(6f)) })
-
-        if (first.towards != b.towards) {
-            // Nicht "Bus": gilt genauso für Straßenbahn und U-Bahn
-            p.addView(text(sz(14f), amber).apply { text = "Nächste Fahrt nur bis ${first.towards}" })
-        }
-        return p
-    }
-
-    /** Mitternacht (Wien) des Tages von [now]. */
-    private fun midnight(now: Long): Long = Calendar.getInstance(vienna).apply {
-        timeInMillis = now
-        set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
-    }.timeInMillis
-
-    /**
-     * Busplan wie am Haltestellenaushang: je Zeile eine Stunde mit ihren Minuten, ab der
-     * aktuellen Stunde. Die nächste erreichbare Fahrt ist grün hinterlegt; Vergangenes ist grau.
-     * Darüber die nächste Fahrt mit Echtzeit (Verspätung) bzw. wann man losgehen muss.
-     */
-    private fun addPlan(p: LinearLayout, b: LineBoard, plan: IntArray, next: Departure?, now: Long, scale: Float, walk: Int) {
-        fun sz(v: Float) = v * scale
-        val base = midnight(now)
-        val nowMin = Math.floorDiv(now - base, 60_000L).toInt()
-
-        // Nächste Fahrt: aus Echtzeit, sonst erste erreichbare Planzeit
-        val highlight: Int? = if (next != null) {
-            val planned = Math.floorDiv(next.planned - base, 60_000L).toInt()
-            // die Planzeit im Fahrplan suchen (±2 min Toleranz für Rundung)
-            plan.minByOrNull { kotlin.math.abs(it - planned) }?.takeIf { kotlin.math.abs(it - planned) <= 2 } ?: planned
-        } else plan.firstOrNull { it >= nowMin + walk }
-
-        // Zeile über dem Plan: nächste Fahrt mit Echtzeit
-        if (next != null) {
-            val m = minutesUntil(next, now)
-            p.addView(text(sz(19f), textMain, true).apply {
-                text = SpannableStringBuilder("Nächste: ").append(timeText(next))
-                    .append(if (m == 0) " · jetzt" else " · in " + duration(m))
-                    .append(if (!next.realtime) " (Plan)" else "")
-                setPadding(0, dp(sz(4f)), 0, 0)
-            })
-        } else if (highlight != null && walk == 0) {
-            p.addView(text(sz(19f), textMain, true).apply {
-                text = "Nächste laut Fahrplan: %02d:%02d".format((highlight / 60) % 24, highlight % 60)
-                setPadding(0, dp(sz(4f)), 0, 0)
-            })
-        }
-
-        // Stundenzeilen ab der aktuellen Stunde (bzw. der Stunde der markierten Fahrt)
-        val startHour = minOf(nowMin, highlight ?: nowMin) / 60
-        val byHour = plan.filter { it / 60 >= startHour }.groupBy { it / 60 }.toSortedMap()
-        val maxRows = when {
-            scale >= 0.95f -> 4
-            scale >= 0.7f -> 3
-            else -> 2
-        }
-        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(sz(6f)), 0, 0) }
-        if (byHour.isEmpty()) {
-            grid.addView(text(sz(18f), textDim).apply { text = "Heute keine Fahrten mehr laut Fahrplan" })
-        }
-        val hlBg = green
-        for ((hour, mins) in byHour.entries.take(maxRows)) {
-            val sb = SpannableStringBuilder()
-            val h = "%02d".format(hour % 24)
-            sb.append(h)
-            sb.setSpan(StyleSpan(Typeface.BOLD), 0, h.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sb.setSpan(ForegroundColorSpan(textMain), 0, h.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sb.append("  │ ")
-            for (m in mins) {
-                val t = "%02d".format(m % 60)
-                val start = sb.length
-                sb.append(t)
-                val end = sb.length
-                when {
-                    m == highlight -> {
-                        sb.setSpan(android.text.style.BackgroundColorSpan(hlBg), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        sb.setSpan(ForegroundColorSpan(Color.BLACK), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        sb.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    }
-                    m < nowMin -> sb.setSpan(ForegroundColorSpan(Color.parseColor("#555555")), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    else -> sb.setSpan(ForegroundColorSpan(textMain), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                }
-                sb.append("  ")
-            }
-            grid.addView(text(sz(if (mins.size > 8) 18f else 22f), textDim).apply {
-                text = sb
-                maxLines = 2
-                typeface = Typeface.MONOSPACE
-                setPadding(0, dp(sz(2f)), 0, dp(sz(2f)))
-            })
-        }
-        p.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        if (next != null && next.towards != b.towards) {
-            p.addView(text(sz(14f), amber).apply { text = "Nächste Fahrt nur bis ${next.towards}" })
-        }
+        ui.showBoards(boards, now, walk) { rbl, line -> Timetable.minutesAround(rbl, line, now) }
     }
 
     // ---------------------------------------------------------------- Bildschirm
@@ -828,7 +447,7 @@ class MainActivity : Activity() {
         val dark = night && !awake
         val wasDark = isDark
         isDark = dark
-        nightOverlay.visibility = if (dark && settings.nightBlack) View.VISIBLE else View.GONE
+        ui.showNightOverlay(dark && settings.nightBlack)
         val lp = window.attributes
         val target = if (dark) 0.02f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         if (lp.screenBrightness != target) {
@@ -872,11 +491,10 @@ class MainActivity : Activity() {
         }
         val hot = tempC != null && tempC >= 40.0
         val warn = when {
-            hot -> String.format(Locale.GERMAN, "  ·  Akku heiß: %.0f °C", tempC)
+            hot -> String.format(Locale.GERMAN, ", Akku heiß: %.0f °C", tempC)
             else -> ""
         }
-        batteryView.text = (if (plugged) "⚡ " else "") + "Akku $pct % ($state)$warn"
-        batteryView.setTextColor(if (hot || (!plugged && pct <= 20)) amber else textDim)
+        ui.showBattery("Akku $pct %, $state$warn", warn = hot || (!plugged && pct <= 20))
     }
 
     /** Antippen im Nachtmodus: 2 Minuten normal anzeigen. */
@@ -959,7 +577,7 @@ class MainActivity : Activity() {
                             minValue = 0; maxValue = 30; value = walkWork[rbl] ?: 0
                             descendantFocusability = NumberPicker.FOCUS_BLOCK_DESCENDANTS
                         }
-                        AlertDialog.Builder(this@MainActivity, android.R.style.Theme_Material_Dialog_Alert)
+                        AlertDialog.Builder(this@MainActivity, R.style.MonitorDialog)
                             .setTitle("Gehzeit zur Haltestelle (Minuten)")
                             .setMessage("0 = aus. Mit Gehzeit zeigt die Tafel, wann du losgehen musst, und blendet Abfahrten aus, die du nicht mehr erreichst.")
                             .setView(picker)
@@ -1083,7 +701,7 @@ class MainActivity : Activity() {
         }
 
         val scroll = ScrollView(this).apply { addView(box) }
-        val builder = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+        val builder = AlertDialog.Builder(this, R.style.MonitorDialog)
             .setTitle("Öffi Monitor – Einstellungen")
             .setView(scroll)
             .setPositiveButton("Speichern") { _, _ ->
@@ -1145,7 +763,7 @@ class MainActivity : Activity() {
         val pad = dp(16f)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#202020"))
+            setBackgroundColor(Palette.torf)
             setPadding(pad, dp(8f), pad, 0)
         }
         var dialog: Dialog? = null
@@ -1153,7 +771,7 @@ class MainActivity : Activity() {
         top.addView(TextView(this).apply {
             text = "Haltestelle suchen"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            setTextColor(textMain)
+            setTextColor(Palette.kalk)
             typeface = Typeface.DEFAULT_BOLD
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         top.addView(Button(this).apply { text = "Schließen"; setOnClickListener { dialog?.dismiss() } })
@@ -1164,14 +782,14 @@ class MainActivity : Activity() {
             imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_SEARCH
             setSingleLine()
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            setTextColor(textMain)
-            setHintTextColor(textDim)
+            setTextColor(Palette.kalk)
+            setHintTextColor(Palette.stein)
         }
         box.addView(input)
         box.addView(TextView(this).apply {
             text = "Tippe auf eine Station, um Linien und Richtungen auszuwählen."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(textDim)
+            setTextColor(Palette.stein)
         })
         val results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(this).apply { addView(results) }
@@ -1183,10 +801,10 @@ class MainActivity : Activity() {
             isClickable = true
             setBackgroundResource(android.R.drawable.list_selector_background)
             addView(TextView(this@MainActivity).apply {
-                text = title; setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f); setTextColor(textMain)
+                text = title; setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f); setTextColor(Palette.kalk)
             })
             if (subtitle.isNotEmpty()) addView(TextView(this@MainActivity).apply {
-                text = subtitle; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); setTextColor(textDim)
+                text = subtitle; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); setTextColor(Palette.stein)
                 maxLines = 1
             })
             setOnClickListener { onClick() }
@@ -1227,7 +845,7 @@ class MainActivity : Activity() {
         }
 
         // Kein Vollbild-Theme: bei Vollbild-Fenstern ignoriert Android adjustResize.
-        dialog = Dialog(this, android.R.style.Theme_Material_NoActionBar)
+        dialog = Dialog(this, R.style.MonitorSearch)
         dialog.setContentView(box)
         dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         dialog.window?.setSoftInputMode(
@@ -1246,7 +864,7 @@ class MainActivity : Activity() {
             val lines = work[plats[i].rbl]
             lines != null && (lines.isEmpty() || plats[i].line.uppercase() in lines)
         }
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+        AlertDialog.Builder(this, R.style.MonitorDialog)
             .setTitle(st.label)
             .setMultiChoiceItems(items, checked) { _, which, isChecked -> checked[which] = isChecked }
             .setPositiveButton("Übernehmen") { _, _ ->

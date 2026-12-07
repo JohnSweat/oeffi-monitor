@@ -110,23 +110,35 @@ Klappt `dpm set-device-owner` nicht (Meldung „already some accounts“ oder
 
 ## Anzeige
 
-- Pro Linie und Richtung eine Tafel mit der nächsten Abfahrt groß und zwei
-  weiteren daneben. Grüne Minuten = Echtzeit, „(Plan)“ = nur Fahrplan.
-- Verspätungen ab 2 Minuten: Planzeit, Verspätung in Orange und neue Zeit,
+Ruhige, dunkle Erdtöne (Torf, Rinde, Kalk), damit die Tafel im Vorzimmer nicht
+blendet. Farbe trägt immer eine Bedeutung: Moosgrün = Echtzeit / nächste Fahrt /
+jetzt losgehen, Ocker = Verspätung, Störung, Warnung. Schrift: Barlow Semi
+Condensed (SIL Open Font License, `app/src/main/assets/fonts/OFL.txt`), mit
+Tabellenziffern, damit Uhr und Minuten nicht springen.
+
+- Kopfzeile: Uhr und Datum links, Wetter rechts. Lange auf die Uhr drücken
+  öffnet die Einstellungen.
+- Pro Linie und Richtung eine Tafel: links groß die Minuten bis zur nächsten
+  Abfahrt (moosgrün = Echtzeit, hell = nur Fahrplan, „laut Plan“), rechts der
+  Busplan bzw. ohne Fahrplandaten die zwei folgenden Abfahrten.
+- Verspätungen ab 2 Minuten: Planzeit, Verspätung in Ocker und neue Zeit,
   z. B. „15:35 +3 15:38“.
-- Störungen der angezeigten Linien erscheinen als orange Leiste unten,
+- Störungen der angezeigten Linien erscheinen als ockerfarbene Leiste unten,
   gemeldeter Stau steht direkt in der Tafel.
 - Rechts unten: Akkustand, ob Strom anliegt und seit wann („lädt seit 14:00“,
   „ohne Strom seit 22:00“), praktisch zum Einstellen einer Zeitschaltuhr.
-  Orange bei unter 20 % ohne Strom oder Akkutemperatur ab 40 °C.
+  Ocker bei unter 20 % ohne Strom oder Akkutemperatur ab 40 °C.
+- Ist wenig Platz (viele Tafeln, Störung), wird die große Zahl kleiner statt
+  abgeschnitten; Busplanzeilen, die nicht ganz passen, fallen weg.
 - Stürzt die App mehrmals hintereinander ab, zeigt sie die Fehlermeldung und
   sucht sofort und alle 5 Minuten nach einer reparierten Version.
 
 ## Busplan
 
-Jede Tafel zeigt oben die nächste Fahrt in Echtzeit (mit Verspätung) bzw. wann
-man losgehen muss, darunter den Fahrplan wie am Haltestellenaushang: je Zeile
-eine Stunde mit ihren Minuten. Die nächste erreichbare Fahrt ist grün markiert.
+Jede Tafel zeigt links die nächste Fahrt in Echtzeit (mit Verspätung), darüber
+bei eingestellter Gehzeit, wann man losgehen muss, und rechts den Fahrplan wie am
+Haltestellenaushang: je Zeile eine Stunde mit ihren Minuten. Die nächste
+erreichbare Fahrt ist moosgrün hinterlegt, vergangene Fahrten sind blass.
 
 Die Fahrplandaten erzeugt der Workflow „Fahrplan aktualisieren“ täglich aus den
 GTFS-Daten der Wiener Linien (`tools/gen_timetable.py`) und legt sie im Release
