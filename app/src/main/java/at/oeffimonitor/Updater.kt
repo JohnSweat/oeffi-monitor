@@ -9,6 +9,9 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -28,6 +31,21 @@ object Updater {
     /** Nach einer fehlgeschlagenen/abgelehnten Version so lange warten, bevor sie erneut versucht wird. */
     private const val RETRY_AFTER_FAILURE_MS = 24 * 60 * 60_000L
     private const val MAX_APK_BYTES = 50L * 1024 * 1024
+    /** Spätestens nach dieser Zeit endet eine Suche mit Meldung, auch wenn das Netz hängt. */
+    private const val DEADLINE_MS = 4 * 60_000L
+    /** Kommt nach dem Installieren so lange keine Rückmeldung, gilt die Installation als gescheitert. */
+    private const val INSTALL_TIMEOUT_MS = 10 * 60_000L
+
+    /** Nummer der aktuellen Suche. Ältere (abgebrochene) Suchen dürfen den Status nicht mehr ändern. */
+    @Volatile private var runId = 0
+    /** Startzeit der laufenden Suche (elapsedRealtime), 0 = keine Suche aktiv. */
+    @Volatile private var runningSince = 0L
+    /** Offene Verbindung der laufenden Suche, damit der Abbruch einen hängenden Download beendet. */
+    @Volatile private var activeConn: HttpURLConnection? = null
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    /** true, solange eine Suche (Prüfen + Download) läuft. */
+    fun isRunning(): Boolean = runningSince != 0L
 
     /**
      * SHA-256 des Zertifikats, mit dem die CI alle Releases signiert (öffentlich, steht in jeder APK).
@@ -93,9 +111,11 @@ object Updater {
     private fun open(url: String): HttpURLConnection =
         (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
-            readTimeout = 60_000
+            readTimeout = 30_000
             instanceFollowRedirects = true
+            useCaches = false
             setRequestProperty("User-Agent", "OeffiMonitor-Updater")
+            activeConn = this
         }
 
     @Suppress("DEPRECATION")
@@ -103,20 +123,114 @@ object Updater {
         info?.signatures?.map { it.toCharsString() }?.toSet()?.takeIf { it.isNotEmpty() }
 
     /**
-     * Läuft im Hintergrund-Thread.
+     * Startet eine Suche in einem eigenen Hintergrund-Thread. Jede Suche endet mit einer Meldung
+     * im Status: Ergebnis, Fehler oder spätestens nach [DEADLINE_MS] „keine Antwort“.
      * @param interactive manuell aus den Einstellungen ausgelöst (ignoriert die Wartezeit nach Fehlern)
      * @param allowPrompt false, wenn Android keinen Bestätigungsdialog zeigen kann (Bildschirm angeheftet)
+     * @return false, wenn bereits eine Suche läuft
      */
-    fun checkAndInstall(context: Context, interactive: Boolean, allowPrompt: Boolean) {
+    fun start(context: Context, interactive: Boolean, allowPrompt: Boolean): Boolean {
         val ctx = context.applicationContext
+        val id: Int
+        synchronized(this) {
+            if (isRunning()) {
+                if (SystemClock.elapsedRealtime() - runningSince < DEADLINE_MS) return false
+                // Sollte der Wächter nicht gegriffen haben: hängende Suche verwerfen
+                abort(ctx, runId)
+            }
+            id = ++runId
+            runningSince = SystemClock.elapsedRealtime()
+        }
+        if (interactive) setStatus(ctx, "suche nach Update …")
+        // Eigener Thread statt Executor: Eine hängende Suche (z. B. DNS ohne Antwort) blockiert
+        // so nie die nächste.
+        val worker = Thread({
+            try {
+                checkAndInstall(ctx, id, interactive, allowPrompt)
+            } catch (t: Throwable) {
+                // Auch schwere Fehler (z. B. zu wenig Speicher) dürfen die Suche nicht offen lassen
+                setStatus(ctx, id, "Fehler: ${t.javaClass.simpleName} ${t.message ?: ""}".take(160))
+            } finally {
+                synchronized(this) {
+                    if (runId == id) {
+                        runningSince = 0L
+                        activeConn = null
+                    }
+                }
+            }
+        }, "updater-$id")
+        worker.isDaemon = true
+        worker.start()
+        mainHandler.postDelayed({ abort(ctx, id) }, DEADLINE_MS)
+        return true
+    }
+
+    /** Bricht Suche [id] ab, falls sie noch läuft. */
+    private fun abort(ctx: Context, id: Int) {
+        val conn: HttpURLConnection?
+        synchronized(this) {
+            if (runId != id || !isRunning()) return
+            runId++ // ab jetzt darf der alte Thread den Status nicht mehr ändern
+            runningSince = 0L
+            conn = activeConn
+            activeConn = null
+        }
+        setStatus(ctx, "abgebrochen: keine Antwort von GitHub nach ${DEADLINE_MS / 60_000} Minuten. " +
+            "WLAN prüfen und erneut suchen.")
+        try { conn?.disconnect() } catch (_: Exception) {}
+    }
+
+    /** Status nur setzen, wenn Suche [id] noch die aktuelle ist. */
+    private fun setStatus(ctx: Context, id: Int, s: String) {
+        if (runId == id) setStatus(ctx, s)
+    }
+
+    /**
+     * Nach einem App-Start: Ergebnis einer vorher angestoßenen Installation nachtragen. Als Device
+     * Owner beendet Android die App beim Installieren, die Erfolgsmeldung kommt dann oft nicht an.
+     */
+    fun onAppStart(context: Context) {
+        val ctx = context.applicationContext
+        val p = prefs(ctx)
+        val code = p.getInt("installingCode", -1)
+        if (code < 0) return
+        val tag = p.getString("installingTag", null) ?: "v1.0.$code"
+        val current = try { currentVersionCode(ctx) } catch (_: Exception) { -1 }
+        when {
+            current >= code -> {
+                p.edit().remove("installingCode").remove("installingTag").remove("pending").apply()
+                setStatus(ctx, "$tag installiert")
+            }
+            System.currentTimeMillis() - p.getLong("installingAt", 0L) > INSTALL_TIMEOUT_MS -> {
+                p.edit().remove("installingCode").remove("installingTag").apply()
+                setStatus(ctx, "$tag: keine Rückmeldung vom Installer, nicht installiert. Erneut suchen.")
+            }
+        }
+    }
+
+    /** Abschluss der Installation (Erfolg oder Fehlschlag) vermerken. */
+    fun installFinished(context: Context) {
+        prefs(context).edit().remove("installingCode").remove("installingTag").apply()
+    }
+
+    private fun checkAndInstall(ctx: Context, id: Int, interactive: Boolean, allowPrompt: Boolean) {
         val file = File(ctx.cacheDir, "update.apk")
+        fun status(s: String) = setStatus(ctx, id, s)
+        // Zwischenstände nur bei manueller Suche: Die stündliche Prüfung soll eine vorherige
+        // Fehlermeldung nicht durch „frage GitHub …“ überschreiben.
+        fun progress(s: String) { if (interactive) status(s) }
         try {
+            progress("frage GitHub nach der neuesten Version …")
             val conn = open("https://api.github.com/repos/${BuildConfig.UPDATE_REPO}/releases/latest")
             conn.setRequestProperty("Accept", "application/vnd.github+json")
             val json = try {
                 val code = conn.responseCode
                 if (code != 200) {
-                    setStatus(ctx, "Prüfung fehlgeschlagen (HTTP $code)")
+                    status(when (code) {
+                        403, 429 -> "GitHub hat zu viele Anfragen gemeldet (HTTP $code). In einer Stunde erneut versuchen."
+                        404 -> "kein Release gefunden (HTTP 404)"
+                        else -> "Prüfung fehlgeschlagen (HTTP $code)"
+                    })
                     return
                 }
                 JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
@@ -129,7 +243,7 @@ object Updater {
             val current = currentVersionCode(ctx)
             if (remote <= current) {
                 prefs(ctx).edit().remove("pending").apply()
-                setStatus(ctx, "aktuell (installiert v1.0.$current, neuestes Release $tag)")
+                status("aktuell (installiert v1.0.$current, neuestes Release $tag)")
                 return
             }
             if (!interactive && recentlyFailed(ctx, remote)) {
@@ -137,14 +251,14 @@ object Updater {
                 return
             }
             if (isReleaseSigned(ctx) == false) {
-                setStatus(ctx, "$tag verfügbar. $WRONG_KEY_HINT")
+                status("$tag verfügbar. $WRONG_KEY_HINT")
                 return
             }
             val owner = isDeviceOwner(ctx)
             if (!owner && !allowPrompt) {
                 // Ohne Device Owner nicht unbeaufsichtigt den Installationsdialog öffnen: Solange er
                 // offen ist, hält nichts den Bildschirm an und das Tablet geht in den Standby.
-                setStatus(ctx, "$tag verfügbar. Zum Installieren „Jetzt nach Update suchen“ drücken " +
+                status("$tag verfügbar. Zum Installieren „Jetzt nach Update suchen“ drücken " +
                     "(ohne Rückfrage nur mit Kiosk-Modus/Device Owner).")
                 prefs(ctx).edit().putString("pending", tag).apply()
                 return
@@ -163,28 +277,45 @@ object Updater {
             }
             val downloadUrl = url
             if (downloadUrl.isNullOrEmpty() || !downloadUrl.startsWith("https://")) {
-                setStatus(ctx, "$tag hat keine $ASSET")
+                status("$tag hat keine $ASSET")
                 return
             }
             if (size > MAX_APK_BYTES) {
-                setStatus(ctx, "$tag: APK unplausibel groß, übersprungen")
+                status("$tag: APK unplausibel groß, übersprungen")
                 markFailed(ctx, remote)
                 return
             }
 
-            setStatus(ctx, "lade $tag …")
+            status("lade $tag …")
             val dl = open(downloadUrl)
             try {
                 if (dl.responseCode != 200) {
-                    setStatus(ctx, "Download fehlgeschlagen (HTTP ${dl.responseCode})")
+                    status("Download fehlgeschlagen (HTTP ${dl.responseCode})")
                     return
                 }
-                dl.inputStream.use { input -> file.outputStream().use { input.copyTo(it) } }
+                dl.inputStream.use { input ->
+                    file.outputStream().use { out ->
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0L
+                        var shown = -1L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            total += n
+                            if (total > MAX_APK_BYTES) throw java.io.IOException("APK zu groß")
+                            if (size > 0) {
+                                val pct = total * 100 / size / 10 * 10
+                                if (pct != shown) { shown = pct; progress("lade $tag … $pct %") }
+                            }
+                        }
+                    }
+                }
             } finally {
                 dl.disconnect()
             }
             if (size > 0 && file.length() != size) {
-                setStatus(ctx, "$tag: Download unvollständig (${file.length()} von $size Bytes)")
+                status("$tag: Download unvollständig (${file.length()} von $size Bytes)")
                 return
             }
 
@@ -197,26 +328,36 @@ object Updater {
             @Suppress("DEPRECATION")
             val archiveCode = archive?.versionCode ?: -1
             if (archive == null || archive.packageName != ctx.packageName || archiveCode <= current) {
-                setStatus(ctx, "$tag: APK ungültig (Paket/Version), übersprungen")
+                status("$tag: APK ungültig (Paket/Version), übersprungen")
                 markFailed(ctx, remote)
                 return
             }
             val archiveSigs = signatures(archive)
             if (archiveSigs != null && archiveSigs != signatures(installed)) {
-                setStatus(ctx, "$tag: falsche Signatur, übersprungen. Neu-Installation per ADB nötig.")
+                status("$tag: falsche Signatur, übersprungen. Neu-Installation per ADB nötig.")
                 markFailed(ctx, remote)
                 return
             }
 
-            install(ctx, file, tag, archiveCode)
+            if (runId != id) return // inzwischen abgebrochen
+            install(ctx, file, tag, archiveCode) { status(it) }
         } catch (e: Exception) {
-            setStatus(ctx, "Fehler: ${e.javaClass.simpleName} ${e.message ?: ""}".take(160))
+            status(errorText(e))
         } finally {
             file.delete()
         }
     }
 
-    private fun install(ctx: Context, file: File, tag: String, versionCode: Int) {
+    /** Verständliche Meldung für typische Netzfehler. */
+    private fun errorText(e: Exception): String = when (e) {
+        is java.net.UnknownHostException -> "keine Internetverbindung (GitHub nicht erreichbar)"
+        is java.net.SocketTimeoutException -> "Zeitüberschreitung: GitHub antwortet nicht. Später erneut versuchen."
+        is javax.net.ssl.SSLException -> "sichere Verbindung zu GitHub fehlgeschlagen (Uhrzeit am Tablet prüfen): ${e.message ?: ""}"
+        is java.net.ConnectException -> "Verbindung zu GitHub fehlgeschlagen (WLAN prüfen)"
+        else -> "Fehler: ${e.javaClass.simpleName} ${e.message ?: ""}"
+    }.take(160)
+
+    private fun install(ctx: Context, file: File, tag: String, versionCode: Int, status: (String) -> Unit) {
         val installer = ctx.packageManager.packageInstaller
         // Liegen gebliebene eigene Sitzungen (z. B. nie bestätigte) aufräumen,
         // sonst erreicht ein Dauerbetrieb irgendwann das Sitzungs-Limit.
@@ -242,7 +383,13 @@ object Updater {
                         .putExtra("versionCode", versionCode),
                     flags,
                 )
-                setStatus(ctx, "installiere $tag …")
+                status(if (isDeviceOwner(ctx)) "installiere $tag … (die Anzeige startet danach neu)"
+                    else "installiere $tag … (gleich am Tablet bestätigen)")
+                prefs(ctx).edit()
+                    .putInt("installingCode", versionCode)
+                    .putString("installingTag", tag)
+                    .putLong("installingAt", System.currentTimeMillis())
+                    .apply()
                 session.commit(pi.intentSender)
             }
         } catch (e: Exception) {
@@ -266,13 +413,21 @@ class UpdateResultReceiver : BroadcastReceiver() {
                     try {
                         context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     } catch (e: Exception) {
+                        Updater.installFinished(context)
                         Updater.setStatus(context, "$tag: Bestätigungsdialog konnte nicht geöffnet werden")
                         Updater.markFailed(context, versionCode)
                     }
+                } else {
+                    Updater.installFinished(context)
+                    Updater.setStatus(context, "$tag: Android hat keinen Bestätigungsdialog geliefert")
                 }
             }
-            PackageInstaller.STATUS_SUCCESS -> Updater.setStatus(context, "$tag installiert")
+            PackageInstaller.STATUS_SUCCESS -> {
+                Updater.installFinished(context)
+                Updater.setStatus(context, "$tag installiert")
+            }
             else -> {
+                Updater.installFinished(context)
                 // Abgelehnt, Signaturkonflikt, zu wenig Speicher, …: 24 h nicht erneut versuchen
                 Updater.markFailed(context, versionCode)
                 val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""

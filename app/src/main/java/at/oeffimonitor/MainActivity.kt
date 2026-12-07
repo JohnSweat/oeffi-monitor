@@ -52,11 +52,9 @@ class MainActivity : Activity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
-    private val updateExecutor = Executors.newSingleThreadExecutor()
     private val planExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var planLoading = false
     private var nextPlanAt = 0L
-    @Volatile private var updating = false
     private lateinit var settings: Settings
 
     private lateinit var ui: MonitorUi
@@ -140,6 +138,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         installCrashRecorder()
+        Updater.onAppStart(this)
         settings = Settings(this)
         window.addFlags(
             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
@@ -205,7 +204,6 @@ class MainActivity : Activity() {
         // sonst landen sie bei bereits gestoppten Executors.
         handler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
-        updateExecutor.shutdownNow()
         planExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -348,20 +346,13 @@ class MainActivity : Activity() {
     }
 
     private fun checkForUpdate(interactive: Boolean) {
-        if (updating || updateExecutor.isShutdown) return
+        if (Updater.isRunning()) return
         // Ohne Device Owner braucht das Update eine Bestätigung am Tablet. Ist der Bildschirm
         // angeheftet, kann Android den Dialog nicht zeigen: bei manueller Suche Anheften lösen.
         if (interactive && !isDeviceOwner && inLockTask()) try { stopLockTask() } catch (_: Exception) {}
         // Ohne Device Owner nur nachfragen, wenn jemand davorsteht (manuell) oder die App kaputt ist
         val allowPrompt = isDeviceOwner || ((interactive || safeMode) && !inLockTask())
-        updating = true
-        try {
-            updateExecutor.execute {
-                try { Updater.checkAndInstall(this, interactive, allowPrompt) } finally { updating = false }
-            }
-        } catch (_: RejectedExecutionException) {
-            updating = false
-        }
+        Updater.start(this, interactive, allowPrompt)
     }
 
     // ---------------------------------------------------------------- Anzeige (Aussehen in MonitorUi)
@@ -670,18 +661,23 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         })
 
-        box.addView(TextView(this).apply {
-            text = "Update: ${Updater.status(this@MainActivity)}\nFahrplan: ${Timetable.status}"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        })
-        box.addView(Button(this).apply {
-            text = "Jetzt nach Update suchen"
-            setOnClickListener {
-                checkForUpdate(interactive = true)
-                text = "Suche läuft … (Status beim nächsten Öffnen)"
-                isEnabled = false
+        val updateStatus = TextView(this).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f) }
+        box.addView(updateStatus)
+        val updateButton = Button(this).apply {
+            setOnClickListener { checkForUpdate(interactive = true) }
+        }
+        box.addView(updateButton)
+        // Status live nachführen, solange die Einstellungen offen sind
+        val updatePoll = object : Runnable {
+            override fun run() {
+                val running = Updater.isRunning()
+                updateStatus.text = "Update: ${Updater.status(this@MainActivity)}\nFahrplan: ${Timetable.status}"
+                updateButton.text = if (running) "Suche läuft …" else "Jetzt nach Update suchen"
+                updateButton.isEnabled = !running
+                handler.postDelayed(this, 500)
             }
-        })
+        }
+        updatePoll.run()
 
         var dialog: AlertDialog? = null
         if (owner) {
@@ -735,7 +731,10 @@ class MainActivity : Activity() {
             }
         }
         dialog = builder.create()
-        dialog.setOnDismissListener { hideSystemUi() }
+        dialog.setOnDismissListener {
+            handler.removeCallbacks(updatePoll)
+            hideSystemUi()
+        }
         dialog.show()
     }
 
