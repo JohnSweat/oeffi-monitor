@@ -699,10 +699,20 @@ class MainActivity : Activity() {
                     statusView.text = "Update: ${Updater.status(this@MainActivity)}\nFahrplan: ${Timetable.status}"
                     button.isEnabled = true
                     button.text = "Jetzt nach Update suchen"
-                    if (Updater.lastCheckUpToDate) {
-                        updateResult.text = "✓ Kein neues Update: Du hast bereits die neueste Version ($version)."
-                        updateResult.visibility = View.VISIBLE
-                    }
+                    val upToDate = Updater.lastCheckUpToDate
+                    val title = if (upToDate) "Kein Update verfügbar" else "Update-Suche"
+                    val msg = if (upToDate)
+                        "✓ Du hast bereits die neueste Version ($version). Es gibt kein neues Update."
+                    else Updater.status(this@MainActivity)
+                    updateResult.text = msg
+                    updateResult.visibility = View.VISIBLE
+                    // Die Zeile unter dem Button liegt oft außerhalb des sichtbaren Bereichs:
+                    // Ergebnis zusätzlich als eigenes Fenster zeigen, damit es nicht übersehen wird.
+                    AlertDialog.Builder(this@MainActivity, R.style.MonitorDialog)
+                        .setTitle(title)
+                        .setMessage(msg)
+                        .setPositiveButton("OK", null)
+                        .show()
                 }
                 if (started) {
                     text = "Suche läuft …"
