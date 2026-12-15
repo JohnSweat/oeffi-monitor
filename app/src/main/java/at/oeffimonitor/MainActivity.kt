@@ -67,6 +67,10 @@ class MainActivity : Activity() {
     /** Nach Antippen im Nachtmodus bis zu diesem Zeitpunkt (elapsedRealtime) hell. */
     private var wakeUntil = 0L
     private var isDark = false
+    /** Letzte Berührung (elapsedRealtime); danach zählt die Zeit bis „Bildschirm aus“. */
+    private var lastTouch = android.os.SystemClock.elapsedRealtime()
+    /** Bildschirm wegen fehlender Berührung aus (schwarz, Beleuchtung auf Minimum). */
+    private var screenOff = false
 
     @Volatile private var result: MonitorResult? = null
     @Volatile private var lastError: String? = null
@@ -205,6 +209,7 @@ class MainActivity : Activity() {
         handler.postDelayed(installCheck, 4 * 60_000L)
         if (safeMode) return
         lastSignature = ""
+        lastTouch = android.os.SystemClock.elapsedRealtime()
         handler.removeCallbacks(ticker)
         tick = 0
         handler.post(ticker)
@@ -231,8 +236,12 @@ class MainActivity : Activity() {
         if (hasFocus) hideSystemUi()
     }
 
-    /** Im Nachtmodus weckt jede Berührung die Anzeige (auch im nur gedimmten Modus). */
+    /**
+     * Jede Berührung startet die Zeit bis „Bildschirm aus“ neu. Ist die Anzeige dunkel (Nachtmodus
+     * oder Bildschirm aus), weckt die erste Berührung sie nur und löst sonst nichts aus.
+     */
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        lastTouch = android.os.SystemClock.elapsedRealtime()
         if (isDark && ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
             wakeUp()
             return true
@@ -266,6 +275,9 @@ class MainActivity : Activity() {
             render()
             applyNightMode()
             renderBattery()
+        } else if (screenOffDue() != screenOff) {
+            // Bildschirm sekundengenau aus- bzw. einschalten, nicht erst beim nächsten 5-s-Takt
+            applyNightMode()
         }
         tick++
     }
@@ -466,15 +478,37 @@ class MainActivity : Activity() {
         return r.boards.none { b -> b.departures.any { minutesUntil(it, now) in 0..60 } }
     }
 
+    /**
+     * Ist es Zeit, den Bildschirm auszuschalten (eingestellte Minuten ohne Berührung)?
+     * Nicht, solange ein Fenster wie die Einstellungen offen ist: Berührungen dort kommen hier
+     * nicht an, und der Bildschirm soll nicht mitten im Einstellen dunkel werden.
+     */
+    private fun screenOffDue(): Boolean {
+        val minutes = settings.screenOffMinutes
+        if (minutes <= 0) return false
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!hasWindowFocus()) { lastTouch = now; return false }
+        return now - lastTouch >= minutes * 60_000L
+    }
+
     private fun applyNightMode() {
         val awake = android.os.SystemClock.elapsedRealtime() < wakeUntil
         val night = nightWindowNow() || (settings.nightDim && settings.darkWhenNoDepartures && nothingWithinHour())
-        val dark = night && !awake
+        val off = screenOffDue()
+        screenOff = off
+        val dark = (night && !awake) || off
         val wasDark = isDark
         isDark = dark
-        ui.showNightOverlay(dark && settings.nightBlack)
+        // Bildschirm aus: ganz schwarz ohne Text; Nachtmodus wie eingestellt
+        if (off) ui.showNightOverlay(true, hint = "") else ui.showNightOverlay(dark && settings.nightBlack)
         val lp = window.attributes
-        val target = if (dark) 0.02f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        // Ganz ausschalten geht nicht: Dann reagiert der Bildschirm nicht mehr auf Antippen,
+        // nur noch auf die Ein-Taste. Daher schwarz und Beleuchtung so weit herunter wie möglich.
+        val target = when {
+            off -> 0f
+            dark -> 0.02f
+            else -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
         if (lp.screenBrightness != target) {
             lp.screenBrightness = target
             window.attributes = lp
@@ -638,6 +672,21 @@ class MainActivity : Activity() {
             setOnClickListener { showStopSearch(work) { renderSel() } }
         })
 
+        box.addView(label("Bildschirm aus nach … ohne Berührung"))
+        val offChoices = intArrayOf(0, 1, 2, 3, 5, 10, 15, 30)
+        val offPicker = NumberPicker(this).apply {
+            minValue = 0; maxValue = offChoices.size - 1
+            displayedValues = offChoices.map { if (it == 0) "nie" else "$it min" }.toTypedArray()
+            value = offChoices.indexOf(settings.screenOffMinutes).takeIf { it >= 0 } ?: 1
+            wrapSelectorWheel = false
+            descendantFocusability = NumberPicker.FOCUS_BLOCK_DESCENDANTS
+        }
+        box.addView(offPicker)
+        box.addView(TextView(this).apply {
+            text = "Der Bildschirm wird schwarz. Antippen schaltet ihn wieder ein, die Abfahrten sind dann sofort aktuell."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        })
+
         box.addView(label("Nachtmodus"))
         val dim = CheckBox(this).apply { text = "Nachtmodus an"; isChecked = settings.nightDim }
         box.addView(dim)
@@ -792,6 +841,7 @@ class MainActivity : Activity() {
                 settings.nightFrom = fromPicker.value
                 settings.nightTo = toPicker.value
                 settings.nightBlack = black.isChecked
+                settings.screenOffMinutes = offChoices[offPicker.value]
                 settings.darkWhenNoDepartures = noDeps.isChecked
                 settings.weatherEnabled = weatherBox.isChecked
                 settings.walkMinutes = walkWork.filterKeys { it in work.keys }

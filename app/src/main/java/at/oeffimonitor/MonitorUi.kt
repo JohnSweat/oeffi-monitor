@@ -168,6 +168,8 @@ private class ShrinkColumn(ctx: Context, private val shrink: TextView, private v
 class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
 
     companion object {
+        const val NIGHT_HINT = "Nachtmodus. Antippen zeigt die Abfahrten."
+
         /** „45 min“, ab einer Stunde „2 h 12 min“ bzw. „1 h“. */
         fun duration(minutes: Int): String {
             if (minutes < 60) return "$minutes min"
@@ -293,7 +295,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = fonts.regular
             gravity = Gravity.CENTER
-            text = "Nachtmodus. Antippen zeigt die Abfahrten."
+            text = NIGHT_HINT
             visibility = View.GONE
             isClickable = true
             setOnClickListener { onNightTap() }
@@ -348,8 +350,12 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
 
     private var overlayShown = false
 
-    /** Nachtmodus weich ein- und ausblenden statt hart umzuschalten. */
-    fun showNightOverlay(show: Boolean) {
+    /**
+     * Nachtmodus weich ein- und ausblenden statt hart umzuschalten.
+     * @param hint Text auf der schwarzen Fläche (leer = ganz schwarz, z. B. Bildschirm aus)
+     */
+    fun showNightOverlay(show: Boolean, hint: String = NIGHT_HINT) {
+        if (show && nightOverlay.text.toString() != hint) nightOverlay.text = hint
         if (show == overlayShown) return
         overlayShown = show
         nightOverlay.animate().cancel()
