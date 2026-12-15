@@ -1,6 +1,7 @@
 package at.oeffimonitor
 
 import android.content.Context
+import android.os.SystemClock
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -27,6 +28,11 @@ object Timetable {
     @Volatile private var plans: Map<Pair<Int, String>, Map<Int, IntArray>> = emptyMap()
     @Volatile private var loadedFor: Set<Int> = emptySet()
     @Volatile private var loadedFileTime = 0L
+    /** Tage (JJJJMMTT), für die die Datei überhaupt Abfahrten enthält (alle Haltepunkte). */
+    @Volatile private var covered: Set<String> = emptySet()
+    @Volatile private var lastDownloadFailed = false
+    @Volatile private var checked = false
+    private var lastDownloadTry = 0L
 
     @Volatile var status: String = "noch nicht geladen"
         private set
@@ -40,12 +46,18 @@ object Timetable {
     fun refresh(context: Context, rbls: Set<Int>, now: Long) {
         val f = file(context)
         val today = dayKey(now)
-        val needDownload = !f.exists() || System.currentTimeMillis() - f.lastModified() > MAX_AGE_MS ||
-            (dates.isNotEmpty() && today !in dates && f.lastModified() == loadedFileTime)
+        // Fehlt der heutige Tag (alte Datei oder Datenlücke der Wiener Linien), höchstens
+        // stündlich neu versuchen statt bei jeder Prüfung 1 MB zu laden
+        val missingToday = loadedFileTime != 0L && f.lastModified() == loadedFileTime && today !in covered &&
+            SystemClock.elapsedRealtime() - lastDownloadTry > 60 * 60_000L
+        val needDownload = !f.exists() || System.currentTimeMillis() - f.lastModified() > MAX_AGE_MS || missingToday
         if (needDownload) {
+            lastDownloadTry = SystemClock.elapsedRealtime()
             try {
                 download(f)
+                lastDownloadFailed = false
             } catch (e: Exception) {
+                lastDownloadFailed = true
                 status = "Download fehlgeschlagen: ${e.javaClass.simpleName} ${e.message ?: ""}".take(120)
             }
         }
@@ -54,11 +66,24 @@ object Timetable {
                 parse(f, rbls)
                 loadedFor = rbls
                 loadedFileTime = f.lastModified()
-                status = "Fahrplan ${dates.firstOrNull().orEmpty()}–${dates.lastOrNull().orEmpty()}, ${plans.size} Linien"
+                val days = covered.sorted()
+                status = if (days.isEmpty()) "Fahrplandatei ohne Abfahrten (Datenlücke der Wiener Linien)"
+                else "Fahrplan ${days.first()}–${days.last()}, ${plans.size} Linien"
             } catch (e: Exception) {
                 status = "Fahrplan unlesbar: ${e.javaClass.simpleName}"
             }
         }
+        checked = true
+    }
+
+    /**
+     * Kurzer Hinweis für die Fußzeile, wenn der Busplan für heute fehlt, sonst null.
+     * Live-Abfahrten der Wiener Linien laufen davon unabhängig weiter.
+     */
+    fun problem(now: Long): String? {
+        if (!checked || dayKey(now) in covered) return null
+        return if (lastDownloadFailed) "Busplan fehlt: Fahrplan nicht geladen"
+        else "Busplan fehlt: Wiener Linien ohne Fahrplan für heute"
     }
 
     private fun download(target: File) {
@@ -86,6 +111,7 @@ object Timetable {
 
     private fun parse(f: File, rbls: Set<Int>) {
         var ds: List<String> = emptyList()
+        val dayIdx = HashSet<Int>()
         val result = HashMap<Pair<Int, String>, HashMap<Int, IntArray>>()
         var current: HashMap<Int, IntArray>? = null
         GZIPInputStream(f.inputStream(), 1 shl 16).bufferedReader(Charsets.UTF_8).useLines { lines ->
@@ -99,6 +125,8 @@ object Timetable {
                         } else null
                     }
                     line.startsWith("T\t") -> {
+                        val tab = line.indexOf('\t', 2)
+                        if (tab > 2) line.substring(2, tab).split(',').forEach { d -> d.toIntOrNull()?.let { dayIdx += it } }
                         val target = current ?: continue
                         val p = line.split('\t')
                         if (p.size < 3) continue
@@ -111,6 +139,7 @@ object Timetable {
         }
         dates = ds
         plans = result
+        covered = dayIdx.mapNotNull { ds.getOrNull(it) }.toSet()
     }
 
     /**

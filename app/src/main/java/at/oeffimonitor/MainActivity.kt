@@ -420,7 +420,10 @@ class MainActivity : Activity() {
         val err = lastError?.let { "      Verbindung gestört: $it" } ?: ""
         val weatherCredit = if (settings.weatherEnabled && weather != null) ", Wetter: Open-Meteo.com" else ""
         val pending = Updater.pendingTag(this)?.let { "      Update $it bereit (Einstellungen)" } ?: ""
-        ui.showFooter("Daten: Wiener Linien$weatherCredit (CC BY 4.0), $stand$err$pending", warn = lastError != null)
+        val planProblem = Timetable.problem(now)
+        val plan = planProblem?.let { "      $it" } ?: ""
+        ui.showFooter("Daten: Wiener Linien$weatherCredit (CC BY 4.0), $stand$err$plan$pending",
+            warn = lastError != null || planProblem != null)
 
         // Störungsmeldungen
         ui.showInfos(r?.trafficInfos.orEmpty())
