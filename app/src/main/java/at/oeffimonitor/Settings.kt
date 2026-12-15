@@ -76,6 +76,14 @@ class Settings(context: Context) {
         get() = p.getBoolean("darkNoDeps", false)
         set(v) = p.edit().putBoolean("darkNoDeps", v).apply()
 
+    /**
+     * Bildschirm nach so vielen Minuten ohne Berührung ausschalten (schwarz, Beleuchtung auf
+     * Minimum); Antippen schaltet ihn wieder ein. 0 = nie.
+     */
+    var screenOffMinutes: Int
+        get() = p.getInt("screenOffMin", 1)
+        set(v) = p.edit().putInt("screenOffMin", v).apply()
+
     var weatherEnabled: Boolean
         get() = p.getBoolean("weather", true)
         set(v) = p.edit().putBoolean("weather", v).apply()

@@ -159,6 +159,16 @@ Regen oder Schnee kommt („Regen ab 17 Uhr (70 %)“). Quelle ist
 dient der Mittelpunkt der gewählten Haltestellen, auf 2 Nachkommastellen
 gerundet (etwa 1 km). Abschaltbar in den Einstellungen.
 
+## Bildschirm aus ohne Berührung
+
+Nach 1 Minute ohne Berührung wird der Bildschirm schwarz und die Beleuchtung
+geht auf das Minimum. Antippen schaltet ihn wieder ein; dieses erste Antippen
+löst sonst nichts aus. Die Abfahrten werden im Hintergrund weiter geladen und
+sind beim Einschalten sofort aktuell. Die Zeit ist in den Einstellungen
+wählbar (nie, 1 bis 30 Minuten). Ganz ausgeschaltet wird der Bildschirm
+bewusst nicht, weil er dann nur noch auf die Ein-Taste reagiert. Solange die
+Einstellungen offen sind, bleibt er an.
+
 ## Nachtmodus
 
 Einstellbares Zeitfenster (Standard 23 bis 6 Uhr). Der Bildschirm wird schwarz
