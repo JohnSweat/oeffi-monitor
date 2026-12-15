@@ -138,17 +138,31 @@ def main():
     dates = [today + dt.timedelta(days=i) for i in range(DAYS)]
     active = [set() for _ in dates]
     names = set(z.namelist())
+    feed_first, feed_last = None, None  # Gültigkeit laut Kalender, nur für die Diagnose
+
+    def seen(d):
+        nonlocal feed_first, feed_last
+        feed_first = d if feed_first is None or d < feed_first else feed_first
+        feed_last = d if feed_last is None or d > feed_last else feed_last
+
     if "calendar.txt" in names:
         wd = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
         for r in gtfs_rows(z, "calendar.txt"):
             start = dt.datetime.strptime(r["start_date"], "%Y%m%d").date()
             end = dt.datetime.strptime(r["end_date"], "%Y%m%d").date()
+            seen(start)
+            seen(end)
             for i, d in enumerate(dates):
                 if start <= d <= end and r[wd[d.weekday()]] == "1":
                     active[i].add(r["service_id"])
     if "calendar_dates.txt" in names:
         idx = {d.strftime("%Y%m%d"): i for i, d in enumerate(dates)}
         for r in gtfs_rows(z, "calendar_dates.txt"):
+            if r["exception_type"] == "1":
+                try:
+                    seen(dt.datetime.strptime(r["date"], "%Y%m%d").date())
+                except ValueError:
+                    pass
             i = idx.get(r["date"])
             if i is None:
                 continue
@@ -157,6 +171,9 @@ def main():
             elif r["exception_type"] == "2":
                 active[i].discard(r["service_id"])
     needed = set().union(*active)
+    print(f"GTFS: {len(trips)} Fahrten, Kalender {feed_first} bis {feed_last}; "
+          f"Betriebstage {dates[0]} bis {dates[-1]}, davon mit Verkehr: "
+          f"{sum(1 for a in active if a)}")
 
     # Abfahrten je (GTFS-Haltepunkt, Linie, service_id)
     events = defaultdict(list)
@@ -242,7 +259,11 @@ def main():
     print(f"{len(per_rbl)} Haltepunkt/Linie-Paare, {lines_out} Fahrplanzeilen, "
           f"{unmatched} Abfahrten ohne RBL, {os.path.getsize(out_path) // 1024} KB -> {out_path}")
     if not per_rbl:
-        sys.exit("Keine Fahrpläne erzeugt")
+        # Exit-Code 3: die Daten der Wiener Linien enthalten für den Zeitraum keine Abfahrten
+        # (z. B. alter Fahrplan abgelaufen, neuer noch nicht veröffentlicht). Der Workflow
+        # behält dann die bisherige Datei; andere Fehler enden mit Code 1.
+        print("Keine Fahrpläne erzeugt", file=sys.stderr)
+        sys.exit(3)
 
 
 if __name__ == "__main__":
