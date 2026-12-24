@@ -22,6 +22,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -192,6 +193,9 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             return if (diff > -60_000L && diff < 60_000L) 0 else diff.floorDiv(60_000L).toInt()
         }
 
+        /** Spätester Zeitpunkt zum Losgehen: Abfahrt samt Verspätung minus Gehzeit. */
+        fun leaveAt(departure: Long, walk: Int): Long = departure - walk * 60_000L
+
         /** Verspätung in ganzen Minuten (Echtzeit gegenüber Fahrplan), 0 wenn pünktlich oder ohne Echtzeit. */
         fun delayMinutes(d: Departure): Int {
             if (!d.realtime) return 0
@@ -216,9 +220,15 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
     lateinit var weatherOutlook: TextView; private set
     lateinit var grid: LinearLayout; private set
     lateinit var infoView: TextView; private set
+    lateinit var infoBox: LinearLayout; private set
     lateinit var footerView: TextView; private set
     lateinit var batteryView: TextView; private set
     lateinit var nightOverlay: TextView; private set
+    lateinit var infoHint: TextView; private set
+    lateinit var infoDetail: ScrollView; private set
+    lateinit var alertView: LinearLayout; private set
+    private var infos: List<TrafficInfo> = emptyList()
+    private var onTripTap: (LineBoard, Departure) -> Unit = { _, _ -> }
 
     fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, ctx.resources.displayMetrics).toInt()
 
@@ -246,7 +256,13 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
      * Ganze Anzeige: Kopfzeile (Uhr, Datum, Wetter), Tafeln, Störungen, Fußzeile und die
      * Fläche für den Nachtmodus darüber.
      */
-    fun build(onLongPressHeader: () -> Unit, onNightTap: () -> Unit): View {
+    fun build(
+        onLongPressHeader: () -> Unit,
+        onNightTap: () -> Unit,
+        onTripTap: (LineBoard, Departure) -> Unit = { _, _ -> },
+        onAlertTap: () -> Unit = {},
+    ): View {
+        this.onTripTap = onTripTap
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Palette.torf)
@@ -281,12 +297,35 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
 
         infoView = text(17f, Palette.kalk).apply {
             maxLines = 3
-            background = rounded(Palette.ockerGrund, 10f)
-            setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
             setLineSpacing(dp(3f).toFloat(), 1f)
+        }
+        infoHint = text(14f, Palette.ocker, fonts.medium).apply {
+            text = "Antippen\nzeigt alles"
+            maxLines = 2
+            gravity = Gravity.END
+            setPadding(dp(16f), 0, 0, 0)
             visibility = View.GONE
         }
-        root.addView(infoView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12f) })
+        // Der Hinweis steht nur da, wenn wirklich Text fehlt
+        infoView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val l = infoView.layout ?: return@addOnLayoutChangeListener
+            val last = minOf(l.lineCount, infoView.maxLines) - 1
+            val cut = last >= 0 && (l.lineCount > last + 1 || l.getEllipsisCount(last) > 0)
+            val wanted = if (cut) View.VISIBLE else View.GONE
+            if (infoHint.visibility != wanted) infoHint.post { infoHint.visibility = wanted }
+        }
+        infoBox = LinearLayout(ctx).apply {
+            // Hinweis daneben statt darunter, damit den Tafeln keine Höhe verloren geht
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Palette.ockerGrund, 10f)
+            setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
+            visibility = View.GONE
+            setOnClickListener { showInfoDetail() }
+            addView(infoView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(infoHint)
+        }
+        root.addView(infoBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12f) })
 
         // Fußzeile: Quelle/Stand links, Akku rechts
         val footer = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -299,6 +338,27 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         // Nachtmodus: dunkle Fläche über allem. Antippen zeigt die Anzeige für 2 Minuten.
         val container = FrameLayout(ctx).apply { setBackgroundColor(Palette.torf) }
         container.addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // Störungstexte in voller Länge; Antippen schließt. Bewusst kein eigenes Fenster: Bei
+        // offenem Dialog bliebe der Bildschirm an.
+        infoDetail = ScrollView(ctx).apply {
+            setBackgroundColor(Palette.torf)
+            isFillViewport = true
+            visibility = View.GONE
+        }
+        container.addView(infoDetail, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // Fällige Erinnerung über allem, Antippen beendet Ton und Hinweis
+        alertView = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Palette.moos)
+            setPadding(dp(32f), dp(24f), dp(32f), dp(24f))
+            visibility = View.GONE
+            setOnClickListener { onAlertTap() }
+        }
+        container.addView(alertView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
         nightOverlay = TextView(ctx).apply {
             setBackgroundColor(android.graphics.Color.BLACK)
             setTextColor(Palette.fuge)
@@ -333,10 +393,15 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
     }
 
     fun showInfos(infos: List<TrafficInfo>) {
+        // Alle paar Sekunden mit denselben Meldungen aufgerufen: offene Ansicht nicht zurückspulen
+        if (infos == this.infos) return
+        this.infos = infos
         if (infos.isEmpty()) {
-            infoView.visibility = View.GONE
+            infoBox.visibility = View.GONE
+            hideInfoDetail()
             return
         }
+        if (infoDetail.visibility == View.VISIBLE) showInfoDetail()
         val sb = SpannableStringBuilder()
         infos.forEachIndexed { i, ti ->
             if (i > 0) sb.append("      ")
@@ -345,7 +410,68 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             if (ti.description.isNotEmpty()) sb.append("  ").append(ti.description)
         }
         infoView.text = sb
-        infoView.visibility = View.VISIBLE
+        infoBox.visibility = View.VISIBLE
+    }
+
+    /** Alle Störungsmeldungen ungekürzt. */
+    private fun showInfoDetail() {
+        val col = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(32f), dp(24f), dp(32f), dp(24f))
+            setOnClickListener { hideInfoDetail() }
+        }
+        fun para(size: Float, color: Int, face: Typeface, top: Float, s: CharSequence) = col.addView(text(size, color, face).apply {
+            maxLines = Int.MAX_VALUE
+            ellipsize = null
+            setLineSpacing(dp(4f).toFloat(), 1f)
+            setPadding(0, dp(top), 0, 0)
+            text = s
+        })
+        para(16f, Palette.stein, fonts.regular, 0f, "Störungen. Antippen schließt.")
+        for (ti in infos) {
+            val lines = if (ti.lines.isNotEmpty()) ti.lines.joinToString(", ") + "  " else ""
+            para(26f, Palette.ocker, fonts.medium, 22f, lines + ti.title)
+            // Die Wiener Linien schicken Titel und Beschreibung oft gleichlautend
+            if (ti.description.isNotEmpty() && ti.description != ti.title) para(22f, Palette.kalk, fonts.regular, 6f, ti.description)
+        }
+        infoDetail.removeAllViews()
+        infoDetail.addView(col, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        infoDetail.visibility = View.VISIBLE
+    }
+
+    fun hideInfoDetail() {
+        infoDetail.visibility = View.GONE
+        infoDetail.removeAllViews()
+    }
+
+    /** @param stale true, wenn die Fahrt zuletzt nicht mehr gemeldet wurde: das offen dazusagen */
+    fun showAlert(r: Reminder, now: Long, stale: Boolean) {
+        val leave = leaveAt(r.time, r.walk)
+        alertView.removeAllViews()
+        fun line(size: Float, face: Typeface, top: Float, s: String) = alertView.addView(text(size, Palette.torf, face).apply {
+            maxLines = 2
+            gravity = Gravity.CENTER
+            setPadding(0, dp(top), 0, 0)
+            text = s
+        })
+        line(72f, fonts.semibold, 0f, "Jetzt losgehen")
+        line(34f, fonts.medium, 14f, "${r.line} nach ${r.towards}")
+        val delay = ((r.time.floorDiv(60_000L)) - r.planned.floorDiv(60_000L)).toInt()
+        val how = when {
+            !r.realtime -> "laut Plan"
+            delay > 0 -> "$delay min verspätet"
+            delay < 0 -> "${-delay} min früher"
+            else -> "pünktlich"
+        }
+        line(28f, fonts.regular, 10f, "Abfahrt ${timeFmt.format(Date(r.time))} ($how), ${r.walk} min Weg")
+        if (now > leave) line(22f, fonts.medium, 10f, "Losgehzeit war schon um ${timeFmt.format(Date(leave))}")
+        if (stale) line(22f, fonts.medium, 10f, "Achtung: Fahrt zuletzt um ${timeFmt.format(Date(r.seenAt))} gemeldet, Zeit kann überholt sein")
+        line(18f, fonts.regular, 26f, "Antippen schließt")
+        alertView.visibility = View.VISIBLE
+    }
+
+    fun hideAlert() {
+        alertView.visibility = View.GONE
     }
 
     fun showFooter(text: CharSequence, warn: Boolean) {
@@ -393,9 +519,10 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
      * Tafeln im Raster. Viele Tafeln (jede Linie/Richtung je Haltepunkt ist eine eigene) passen
      * sonst nicht auf ein kleines Tablet: ab 5 Tafeln drei Spalten, ab der dritten Zeile kleiner.
      * @param walk Gehzeit je RBL in Minuten
+     * @param armed Ist für diese Fahrt eine Erinnerung gestellt?
      * @param planFor Fahrplan (Minuten ab Mitternacht) je RBL und Linie, null ohne Fahrplan
      */
-    fun showBoards(boards: List<LineBoard>, now: Long, walk: Map<Int, Int>, planFor: (Int, String) -> IntArray?) {
+    fun showBoards(boards: List<LineBoard>, now: Long, walk: Map<Int, Int>, armed: (LineBoard, Departure) -> Boolean = { _, _ -> false }, planFor: (Int, String) -> IntArray?) {
         grid.removeAllViews()
         val cols = when {
             boards.size == 1 -> 1
@@ -409,7 +536,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         boards.chunked(cols).forEach { rowBoards ->
             val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
             rowBoards.forEachIndexed { i, b ->
-                row.addView(panel(b, now, scale, maxDeps, walk[b.rbl] ?: 0, planFor), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                row.addView(panel(b, now, scale, maxDeps, walk[b.rbl] ?: 0, armed, planFor), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
                     if (i > 0) leftMargin = gap
                 })
             }
@@ -443,7 +570,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
      * Eine Tafel: Linie und Ziel oben, darunter links groß die nächste Fahrt in Minuten und
      * rechts, was danach kommt (Busplan nach Stunden oder die nächsten Abfahrten).
      */
-    private fun panel(b: LineBoard, now: Long, scale: Float, maxDeps: Int, walk: Int, planFor: (Int, String) -> IntArray?): View {
+    private fun panel(b: LineBoard, now: Long, scale: Float, maxDeps: Int, walk: Int, armed: (LineBoard, Departure) -> Boolean, planFor: (Int, String) -> IntArray?): View {
         fun sz(v: Float) = v * scale
         val p = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -473,21 +600,39 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
 
         // Mit Gehzeit: nur Abfahrten, die man zu Fuß noch erreicht
         val upcoming = b.departures.filter { minutesUntil(it, now) >= maxOf(0, walk) }.take(maxDeps)
-        if (walk > 0 && upcoming.isNotEmpty()) {
-            val leave = minutesUntil(upcoming[0], now) - walk
-            val leaveAt = timeFmt.format(Date(now + leave * 60_000L))
-            p.addView(text(sz(20f), if (leave <= 1) Palette.moos else if (leave <= 5) Palette.ocker else Palette.stein, fonts.medium).apply {
-                text = if (leave <= 1) "Jetzt losgehen" else "In ${duration(leave)} losgehen, um $leaveAt"
-                setPadding(0, dp(sz(10f)), 0, 0)
-            })
-        }
-
         val plan = planFor(b.rbl, b.line)?.takeIf { it.isNotEmpty() }
         val base = midnight(now)
         val nowMin = Math.floorDiv(now - base, 60_000L).toInt()
         val first = upcoming.firstOrNull()
         // Ohne angekündigte Fahrt die nächste erreichbare laut Fahrplan
         val planNext = if (first == null && plan != null) plan.firstOrNull { it >= nowMin + walk } else null
+
+        // Losgehzeit = Abfahrt minus Gehzeit, erst danach auf Minuten kürzen. Von „jetzt“ plus
+        // gerundeten Minuten gerechnet spränge sie jede Minute und wäre bis zu 1 Minute zu früh.
+        val leave = when {
+            walk <= 0 -> null
+            first != null -> leaveAt(first.time, walk)
+            planNext != null -> leaveAt(base + planNext * 60_000L, walk)
+            else -> null
+        }
+        if (leave != null) {
+            val minutes = Math.floorDiv(leave - now, 60_000L).toInt()
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(sz(10f)), 0, 0)
+            }
+            row.addView(text(sz(20f), if (minutes < 1) Palette.moos else if (minutes <= 5) Palette.ocker else Palette.stein, fonts.medium).apply {
+                text = if (minutes < 1) "Jetzt losgehen" else "In ${duration(minutes)} losgehen, um ${timeFmt.format(Date(leave))}"
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            // In der letzten Minute ist es für eine Erinnerung zu spät
+            if (first != null && minutes >= 1) {
+                val on = armed(b, first)
+                // In drei Spalten zeigt nur die Farbe, dass die Erinnerung gestellt ist
+                row.addView(pill(if (on && scale >= 1f) "Erinnerung an" else "Erinnern", on, 16f, scale) { onTripTap(b, first) })
+            }
+            p.addView(row)
+        }
 
         if (first == null && planNext == null) {
             p.addView(text(sz(22f), Palette.stein).apply {
@@ -514,9 +659,9 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
                 // die Planzeit im Fahrplan suchen (±2 min Toleranz für Rundung)
                 plan.minByOrNull { kotlin.math.abs(it - planned) }?.takeIf { kotlin.math.abs(it - planned) <= 2 } ?: planned
             } else planNext
-            hourPlan(plan, highlight, nowMin, scale, liveRows(b, upcoming.drop(1), now, scale))
+            hourPlan(plan, highlight, nowMin, scale, liveRows(b, upcoming.drop(1), now, scale, walk, armed))
         } else {
-            nextDepartures(b, upcoming.drop(1), now, scale)
+            nextDepartures(b, upcoming.drop(1), now, scale, walk, armed)
         }
         body.addView(later, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, if (plan != null) 2f else 1.2f))
         p.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(sz(6f)) })
@@ -559,13 +704,18 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
     }
 
     /** Die nächsten Abfahrten nach der ersten, untereinander (ohne Fahrplandaten). */
-    private fun nextDepartures(b: LineBoard, deps: List<Departure>, now: Long, scale: Float): View {
+    private fun nextDepartures(b: LineBoard, deps: List<Departure>, now: Long, scale: Float, walk: Int, armed: (LineBoard, Departure) -> Boolean): View {
         fun sz(v: Float) = v * scale
         val col = FitRowsColumn(ctx).apply { gravity = Gravity.CENTER_VERTICAL }
         deps.forEachIndexed { i, d ->
-            col.addView(text(sz(28f), if (d.realtime) Palette.kalk else Palette.stein, fonts.medium).apply {
-                text = duration(minutesUntil(d, now))
+            col.addView(LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 if (i > 0) setPadding(0, dp(sz(10f)), 0, 0)
+                addView(text(sz(28f), if (d.realtime) Palette.kalk else Palette.stein, fonts.medium).apply {
+                    text = duration(minutesUntil(d, now))
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                leavePill(b, d, walk, armed, 18f, scale)?.let { addView(it) }
             })
             col.addView(text(sz(15f), Palette.stein).apply {
                 text = SpannableStringBuilder(timeText(d))
@@ -577,27 +727,58 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
     }
 
     /**
-     * Die folgenden Abfahrten in je einer Zeile über dem Busplan: „13 min  16:40 +4 16:44“.
-     * Der Busplan selbst kennt nur Planzeiten; ohne diese Zeilen sähe man Verspätungen erst,
-     * wenn der Bus der nächste ist.
+     * Die folgenden Abfahrten in je einer Zeile über dem Busplan: „los 16:39  16:40 +4 16:44  13 min“,
+     * ohne Gehzeit „13 min  16:40 +4 16:44“. Der Busplan selbst kennt nur Planzeiten; ohne diese
+     * Zeilen sähe man Verspätungen erst, wenn der Bus der nächste ist.
      */
-    private fun liveRows(b: LineBoard, deps: List<Departure>, now: Long, scale: Float): List<View> {
+    private fun liveRows(b: LineBoard, deps: List<Departure>, now: Long, scale: Float, walk: Int, armed: (LineBoard, Departure) -> Boolean): List<View> {
         fun sz(v: Float) = v * scale
         return deps.map { d ->
+            val short = d.towards != b.towards
+            val minutes = duration(minutesUntil(d, now))
             LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 isBaselineAligned = true
                 setPadding(0, dp(sz(3f)), 0, dp(sz(3f)))
-                addView(text(sz(20f), if (d.realtime) Palette.kalk else Palette.stein, fonts.medium).apply {
-                    text = duration(minutesUntil(d, now))
-                    minWidth = dp(sz(78f))
-                })
+                val leave = leavePill(b, d, walk, armed, 18f, scale)
+                if (leave != null) {
+                    addView(leave)
+                    setOnClickListener { onTripTap(b, d) }
+                } else {
+                    addView(text(sz(20f), if (d.realtime) Palette.kalk else Palette.stein, fonts.medium).apply {
+                        text = minutes
+                        minWidth = dp(sz(78f))
+                    })
+                }
                 addView(text(sz(18f), Palette.stein).apply {
-                    text = SpannableStringBuilder(timeText(d))
-                        .append(if (d.towards != b.towards) "  bis ${d.towards}" else "")
+                    text = SpannableStringBuilder(timeText(d)).append(if (short) "  bis ${d.towards}" else "")
+                    if (leave != null) setPadding(dp(sz(10f)), 0, 0, 0)
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                // Abweichendes Ziel und Verspätung sind wichtiger als die Minuten: Reicht der Platz
+                // nicht für alles (kurzgeführte Fahrt, drei Spalten), fallen die Minuten weg
+                if (leave != null && !short && scale >= 1f) addView(text(sz(16f), Palette.stein).apply {
+                    text = minutes
+                    setPadding(dp(sz(6f)), 0, 0, 0)
                 })
             }
         }
+    }
+
+    /** Schaltfläche an einer Fahrt: Moos = Erinnerung gestellt. Kaum höher als die Zeile, der Platz ist knapp. */
+    private fun pill(label: String, on: Boolean, size: Float, scale: Float, onTap: () -> Unit) =
+        text(size * scale, if (on) Palette.torf else Palette.kalk, fonts.medium).apply {
+            text = label
+            gravity = Gravity.CENTER
+            background = rounded(if (on) Palette.moos else Palette.fuge, 6f * scale)
+            setPadding(dp(8f * scale), dp(3f * scale), dp(8f * scale), dp(3f * scale))
+            setOnClickListener { onTap() }
+        }
+
+    /** „los 16:39“ zu einer folgenden Fahrt, zugleich Schaltfläche für die Erinnerung. */
+    private fun leavePill(b: LineBoard, d: Departure, walk: Int, armed: (LineBoard, Departure) -> Boolean, size: Float, scale: Float): View? {
+        if (walk <= 0) return null
+        val at = timeFmt.format(Date(leaveAt(d.time, walk)))
+        return pill("los $at", armed(b, d), size, scale) { onTripTap(b, d) }
     }
 
     /** Mitternacht (Wien) des Tages von [now]. */

@@ -135,6 +135,15 @@ object Updater {
         return msg
     }
 
+    /** Merkt sich, dass jemand am Tablet nach einem Update gesucht hat. */
+    fun markRequested(context: Context) {
+        prefs(context).edit().putLong("requestedAt", System.currentTimeMillis()).apply()
+    }
+
+    /** Hat in den letzten 10 Minuten jemand am Tablet nach einem Update gesucht? */
+    fun recentlyRequested(context: Context): Boolean =
+        System.currentTimeMillis() - prefs(context).getLong("requestedAt", 0L) in 0..10 * 60_000L
+
     fun setStatus(context: Context, s: String) {
         val time = java.text.SimpleDateFormat("dd.MM. HH:mm", java.util.Locale.GERMAN)
             .apply { timeZone = java.util.TimeZone.getTimeZone("Europe/Vienna") }
