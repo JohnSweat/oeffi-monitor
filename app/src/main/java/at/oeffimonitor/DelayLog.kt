@@ -22,6 +22,7 @@ object DelayLog {
     private val tracker = TripTracker { rbl, line, now -> Timetable.minutesAround(rbl, line, now) }
     private var store: TripStore? = null
     private var lastSelection: Map<Int, Set<String>>? = null
+    private var lastLines: Set<String> = emptySet()
     private var coverageSaved: Coverage? = null
     private val uploader = Executors.newSingleThreadExecutor()
     private val uploading = AtomicBoolean(false)
@@ -58,24 +59,30 @@ object DelayLog {
     }
 
     /** Läuft im Abfrage-Thread, nach jeder erfolgreichen Abfrage. */
-    fun record(context: Context, r: MonitorResult, selection: Map<Int, Set<String>>) {
+    fun record(context: Context, r: MonitorResult, selection: Map<Int, Set<String>>, lines: Set<String>) {
         val c = context.applicationContext
         try {
             val now = r.fetchedAt + r.clockOffset
             val s = store(c)
             if (selection != lastSelection) {
                 tracker.coverage?.let { s.addCoverage(it) }
+                s.addNotices(tracker.notices(lastLines))
                 tracker.reset()
                 lastSelection = selection
                 coverageSaved = null
             }
+            lastLines = lines
             val before = tracker.coverage
             tracker.ingest(r.boards, r.trafficInfos, now).forEach { s.add(it) }
             val cov = tracker.coverage ?: return
             // Neuer Zeitraum nach einer Lücke: das Ende des alten noch festhalten
             if (before != null && before.from != cov.from) { s.addCoverage(before); coverageSaved = null }
             val saved = coverageSaved
-            if (saved == null || cov.to - saved.to >= COVERAGE_INTERVAL_MS) { s.addCoverage(cov); coverageSaved = cov }
+            if (saved == null || cov.to - saved.to >= COVERAGE_INTERVAL_MS) {
+                s.addCoverage(cov)
+                s.addNotices(tracker.notices(lines))
+                coverageSaved = cov
+            }
             if (hasToken(c) && SystemClock.elapsedRealtime() >= nextUpload) upload(c, now)
         } catch (e: Exception) {
             prefs(c).edit().putString("error", "Aufzeichnen fehlgeschlagen: ${e.javaClass.simpleName}").apply()

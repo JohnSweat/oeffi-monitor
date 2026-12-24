@@ -105,11 +105,13 @@ class TripUpload(
             MonthData(
                 TripCsv.parseTrips(remote("daten/fahrten-$m.csv", head)),
                 TripCsv.parseCoverage(remote("daten/beobachtung-$m.csv", head)),
+                TripCsv.parseNotices(remote("daten/stoerungen-$m.csv", head)),
             ).merge(store.read(m))
         }
         merged.forEach { (m, data) ->
             file("daten/fahrten-$m.csv", TripCsv.trips(data))
             file("daten/beobachtung-$m.csv", TripCsv.coverage(data))
+            file("daten/stoerungen-$m.csv", TripCsv.notices(data))
             file("$m.md", TripReport.month(m, data, now))
         }
         file("README.md", TripReport.readme((pages + months).distinct()))

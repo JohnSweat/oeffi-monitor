@@ -318,9 +318,9 @@ class MainActivity : Activity() {
 
         checkReminder(now)
 
-        // Im Nachtmodus (Zeitfenster) keine Abfragen: spart Daten und schont die API.
-        // Mit scharfer Erinnerung schon, sonst ginge eine Verspätung an ihr vorbei.
-        if (tick % Settings.REFRESH_SECONDS == 0 && (reminder != null || !(isDark && nightWindowNow()))) refresh()
+        // Auch nachts und bei dunklem Bildschirm abfragen: Das Verspätungsprotokoll soll keine
+        // Lücken haben, und eine Erinnerung muss Verspätungen mitbekommen.
+        if (tick % Settings.REFRESH_SECONDS == 0) refresh()
         if (android.os.SystemClock.elapsedRealtime() >= nextWeatherAt) refreshWeather()
         if (android.os.SystemClock.elapsedRealtime() >= nextPlanAt) refreshPlan()
         // Selbst-Update: 2 Minuten nach dem Start, danach stündlich
@@ -410,16 +410,42 @@ class MainActivity : Activity() {
         ui.showWeather(w)
     }
 
+    /** Störungsmeldungen mit Zeiten, nur im Abfrage-Thread benutzt. */
+    private var infoLines: Set<String> = emptySet()
+    private var infoGeneration = -1
+    private var infoList: List<TrafficInfo>? = null
+    private var infoAt = 0L
+
+    /**
+     * Ergänzt die Störungsmeldungen samt Veröffentlichungszeit, höchstens einmal pro Minute abgefragt.
+     * Klappt das nicht, bleiben die Meldungen aus der Abfahrtsabfrage (ohne Zeiten).
+     */
+    private fun withTrafficInfos(r: MonitorResult, selection: Map<Int, Set<String>>, generation: Int): MonitorResult {
+        // Einmal gesehene Linien behalten: Gerade bei einer Störung kann eine Linie ohne Abfahrten sein
+        val known = if (generation == infoGeneration) infoLines else selection.values.flatten().toSet()
+        val lines = (known + r.boards.map { it.line }).distinctBy { it.uppercase() }.toSet()
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (generation != infoGeneration || lines != infoLines || now - infoAt >= 60_000L) {
+            infoGeneration = generation
+            infoLines = lines
+            // Auch nach einem Fehler erst in einer Minute wieder, damit die Abfahrten nicht darauf warten
+            infoAt = now
+            infoList = try { WlApi.fetchTrafficInfos(lines, selection.keys.toList()) } catch (_: Exception) { null }
+        }
+        return infoList?.let { r.copy(trafficInfos = it) } ?: r
+    }
+
     /** Läuft im Hintergrund-Thread. */
     private fun fetchInBackground(selection: Map<Int, Set<String>>, generation: Int) {
         var outdated = false
         try {
-            val r = WlApi.fetch(selection.keys.toList()) { rbl, line -> settings.shows(selection, rbl, line) }
+            val monitor = WlApi.fetch(selection.keys.toList()) { rbl, line -> settings.shows(selection, rbl, line) }
+            val r = withTrafficInfos(monitor, selection, generation)
             outdated = generation != configGeneration
             if (!outdated) {
                 result = r
                 lastError = null
-                DelayLog.record(this, r, selection)
+                DelayLog.record(this, r, selection, infoLines)
             }
         } catch (e: Exception) {
             outdated = generation != configGeneration
@@ -496,7 +522,9 @@ class MainActivity : Activity() {
         val boards = r?.boards.orEmpty()
         val walk = settings.walkMinutes
         val armed = reminder
-        val sig = walk.toString() + armed?.planned + armed?.rbl + armed?.line + Timetable.version() + Timetable.minuteOfDay(now) + boards.joinToString("|") { b ->
+        val reasons = boards.map { it.line }.distinct()
+            .associateWith { TrafficInfo.active(r?.trafficInfos.orEmpty(), it, now) }
+        val sig = reasons.toString() + walk.toString() + armed?.planned + armed?.rbl + armed?.line + Timetable.version() + Timetable.minuteOfDay(now) + boards.joinToString("|") { b ->
             b.rbl.toString() + b.line + b.towards + b.trafficJam + b.departures.filter { minutesUntil(it, now) >= 0 }
                 .take(3).joinToString(",") { "${minutesUntil(it, now)}${it.realtime}${it.towards}${delayMinutes(it)}" }
         } + (r == null) + stale + (lastError != null)
@@ -515,7 +543,7 @@ class MainActivity : Activity() {
             })
             return
         }
-        ui.showBoards(boards, now, walk, { b, d -> armed?.matches(b, d) == true }) { rbl, line ->
+        ui.showBoards(boards, now, walk, { b, d -> armed?.matches(b, d) == true }, { reasons[it].orEmpty() }) { rbl, line ->
             Timetable.minutesAround(rbl, line, now)
         }
     }

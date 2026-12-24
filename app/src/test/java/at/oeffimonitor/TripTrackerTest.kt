@@ -128,4 +128,47 @@ class TripTrackerTest {
         assertEquals(listOf("Falschparker (Beispielgasse)"), done.single().reasons)
         assertTrue(done.single().jam)
     }
+
+    private val info = TrafficInfo("99A: Falschparker", "Linie 99A: Nach einer Fahrtbehinderung unterschiedliche Intervalle.", listOf("99A"),
+        "Falschparker", "Beispielgasse", noon - 5 * min, noon + 60 * min, "I1", noon + 2 * min, noon + 2 * min)
+
+    @Test fun meldungMitVeroeffentlichungszeitAuchOhneVerspaetung() {
+        poll(noon, noon + 10 * min, infos = listOf(info)) { emptyList() }
+        // Die Abfrage mit den Zeiten fällt aus: Zeiten bleiben erhalten
+        poll(noon + 10 * min + 20_000L, noon + 12 * min, infos = listOf(info.copy(start = null, end = null, created = null, updated = null))) { emptyList() }
+        val n = tracker.notices(setOf("99A")).single()
+        assertEquals(noon + 2 * min, n.created)
+        assertEquals("Falschparker (Beispielgasse)", n.reason)
+        assertEquals(noon, n.from)
+        assertEquals(noon + 12 * min, n.to)
+        assertTrue(tracker.notices(setOf("98B")).isEmpty())
+    }
+
+    @Test fun geaenderterWortlautIstEinEigenerEintrag() {
+        poll(noon, noon + 5 * min, infos = listOf(info)) { emptyList() }
+        poll(noon + 5 * min + 20_000L, noon + 9 * min, infos = listOf(info.copy(description = "Neuer Text"))) { emptyList() }
+        assertEquals(listOf(info.description, "Neuer Text"), tracker.notices(setOf("99A")).map { it.text })
+    }
+
+    @Test fun fahrtNenntVeroeffentlichungszeit() {
+        val planned = noon + 5 * min
+        val real = planned + 5 * min
+        poll(noon, real + 3 * min, infos = listOf(info)) { t -> if (t <= real) listOf(dep(planned, real)) else emptyList() }
+        assertEquals(listOf("Falschparker (Beispielgasse), veröffentlicht 12:02"), done.single().reasons)
+    }
+
+    /** Aufbau wie in einer echten Antwort von trafficInfoList (24.12.2026), Linie und Ort erfunden. */
+    @Test fun liestMeldungenAusDerListe() {
+        val data = org.json.JSONObject("""{"trafficInfos":[
+          {"refTrafficInfoCategoryId":2,"reasonName":"Falschparker","name":"I1","title":"99A: Falschparker","description":"Text","location":"Beispielgasse","status":"active",
+           "time":{"start":"2026-12-15T11:36:00.000+0100","end":"2026-12-15T12:43:00.000+0100","created":"2026-12-15T11:55:00.000+0100","lastUpdate":"2026-12-15T12:01:00.000+0100"},"relatedLines":["99A"]},
+          {"refTrafficInfoCategoryId":3,"reasonName":"undefined","name":"R1","title":"Fahrtbehinderung\nFalschparker","description":"","relatedLines":["99A"],"relatedStops":[1]},
+          {"refTrafficInfoCategoryId":3,"reasonName":"undefined","name":"R2","title":"Bauarbeiten\nEinstieg verlegt","description":"","relatedLines":["99A"],"relatedStops":[2]}]}""")
+        val t = WlApi.parseTrafficInfos(data, setOf("99A"), listOf(1)).single()
+        assertEquals("Falschparker (Beispielgasse)", t.reasonText)
+        assertEquals(noon - 5 * min, t.created)
+        assertEquals(noon + min, t.updated)
+        assertEquals(1, TrafficInfo.active(listOf(t), "99a", noon).size)
+        assertEquals(0, TrafficInfo.active(listOf(t), "99A", noon + 60 * min).size)
+    }
 }

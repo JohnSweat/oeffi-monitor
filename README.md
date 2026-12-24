@@ -126,6 +126,8 @@ Tabellenziffern, damit Uhr und Minuten nicht springen.
   eigene Prognose „15:35 laut Plan“. Zu früh steht als „15:35 −1 15:34“ da. Für
   spätere Fahrten schicken die Wiener Linien oft nur die Planzeit; eine Prognose
   kommt erst, wenn der Bus näher ist.
+- Meldet eine Linie eine Störung, steht der offizielle Grund mit Veröffentlichungszeit auf ihrer Tafel
+  („Linie 13A, gemeldet 19:55: Falschparker (…)“). Er gilt für die Linie, nicht für einen bestimmten Bus.
 - Störungen der angezeigten Linien erscheinen als ockerfarbene Leiste unten,
   gemeldeter Stau steht direkt in der Tafel. Ist der Text zu lang für die Leiste,
   zeigt Antippen alle Meldungen ungekürzt.
@@ -175,7 +177,10 @@ Was das Protokoll belegt und was nicht:
 - Fahrten, die im Fahrplan stehen und live fehlen, heißen „ungeklärt“, nicht „ausgefallen“. Live-Daten
   und Fahrplandaten weichen auf manchen Linien durchgehend um 2 Minuten voneinander ab, deshalb
   gelten bis zu 5 Minuten Unterschied als dieselbe Fahrt.
-- Im Nachtmodus und ohne WLAN wird nicht aufgezeichnet; die Beobachtungszeiten stehen bei jedem Tag.
+- Aufgezeichnet wird rund um die Uhr, auch bei dunklem Bildschirm. Lücken gibt es ohne Strom oder WLAN
+  und wenn die App nicht im Vordergrund läuft; die Beobachtungszeiten stehen bei jedem Tag.
+- Alle offiziellen Störungsmeldungen zu den gewählten Linien stehen mit Grund, Wortlaut und
+  Veröffentlichungszeit da, auch wenn kein Bus zu spät war.
 
 Der Schlüssel liegt im privaten Speicher der App. Er gilt nur für dieses eine Repo und lässt sich
 auf GitHub jederzeit löschen.
@@ -221,20 +226,21 @@ und schwarzem Bildschirm um. Solange die Einstellungen offen sind, bleibt er an.
 
 Einstellbares Zeitfenster (Standard 23 bis 6 Uhr). Der Bildschirm wird schwarz
 oder nur stark gedimmt, optional auch dann, wenn in der nächsten Stunde nichts
-fährt. Antippen zeigt die Anzeige für 2 Minuten. Während des Zeitfensters fragt
-die App keine Abfahrten ab.
+fährt. Antippen zeigt die Anzeige für 2 Minuten. Die Abfahrten werden auch
+nachts weiter abgefragt, damit das Verspätungsprotokoll keine Lücken hat.
 
 ## Verbindungen nach außen
 
 Das Tablet baut nur ausgehende HTTPS-Verbindungen auf:
-`www.wienerlinien.at` (Abfahrten, alle 20 s), `api.open-meteo.com` (Wetter,
+`www.wienerlinien.at` (Abfahrten alle 20 s, Störungen jede Minute), `api.open-meteo.com` (Wetter,
 alle 15 min), `api.github.com` und GitHub-Downloads (Updates stündlich,
 Fahrplan täglich, Verspätungsprotokoll stündlich, falls eingerichtet).
 
 ## Technik
 
 - Kotlin, nur Android-Framework, keine weiteren Bibliotheken, minSdk 24.
-- API: `https://www.wienerlinien.at/ogd_realtime/monitor?stopId=…&activateTrafficInfo=stoerungkurz&activateTrafficInfo=stoerunglang`
+- API: `https://www.wienerlinien.at/ogd_realtime/monitor?stopId=…&activateTrafficInfo=stoerungkurz&activateTrafficInfo=stoerunglang`,
+  Störungen mit Zeiten: `https://www.wienerlinien.at/ogd_realtime/trafficInfoList?relatedLine=…`
 - Android 7 kennt manche neueren Stammzertifikate nicht (z. B. Let’s Encrypt).
   Sie liegen deshalb unter `app/src/main/res/raw` bei.
 - Signatur: Der Schlüssel liegt AES-256-verschlüsselt in

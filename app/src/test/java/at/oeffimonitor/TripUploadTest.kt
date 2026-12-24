@@ -118,4 +118,25 @@ class TripUploadTest {
         assertTrue(page.contains("Beobachtet: 11:00–13:00. Fahrten mit Prognose: 3, nur mit Planzeit: 1."))
         assertTrue(page.contains("- 12:40, Linie 99A, Teststraße Richtung Endstation; \"Nord\": steht im Fahrplan, kam in den Live-Daten nicht vor."))
     }
+
+    private val notice = LineNotice("I1", "99A", "Falschparker (Ort)", "Linie 99A; \"Text\"", noon, noon + 30 * min,
+        noon - 5 * min, noon + 10 * min, noon - 20 * min, noon + 60 * min)
+
+    @Test fun meldungenHinUndZurueckUndVerlaengert() {
+        val store = TripStore(tmp.root)
+        store.addNotices(listOf(notice.copy(to = noon + 5 * min)))
+        store.addNotices(listOf(notice))
+        assertEquals(listOf(notice), store.read("2026-12").notices)
+        val gh = FakeGitHub()
+        upload(gh, store)
+        assertEquals(listOf(notice), TripCsv.parseNotices(gh.files["daten/stoerungen-2026-12.csv"]!!))
+        assertTrue(gh.files["2026-12.md"]!!.contains(
+            "| 11:55, geändert 12:10 | 99A | Falschparker (Ort) | Linie 99A; \"Text\" | 11:40–13:00 | 12:00–12:30 |"))
+    }
+
+    @Test fun meldungOhneZeitenErfindetKeine() {
+        val page = TripReport.month("2026-12", MonthData(emptyList(), emptyList(),
+            listOf(notice.copy(created = null, updated = null, start = null, end = null))), noon)
+        assertTrue(page.contains("| keine Angabe | 99A | Falschparker (Ort) | Linie 99A; \"Text\" | keine Angabe | 12:00–12:30 |"))
+    }
 }
