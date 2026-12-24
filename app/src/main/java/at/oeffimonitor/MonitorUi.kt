@@ -127,6 +127,14 @@ private class ChipSpan(
  */
 private class FitRowsColumn(ctx: Context) : LinearLayout(ctx) {
     init { orientation = VERTICAL }
+
+    /**
+     * Zeilen in voller Höhe messen. Sonst drückt LinearLayout die letzte auf den Restplatz
+     * zusammen, sie gilt dann als passend und wird mit abgeschnittener Schrift gezeichnet.
+     */
+    override fun measureChildWithMargins(child: View, parentWidthMeasureSpec: Int, widthUsed: Int, parentHeightMeasureSpec: Int, heightUsed: Int) =
+        super.measureChildWithMargins(child, parentWidthMeasureSpec, widthUsed, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED), 0)
+
     override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean =
         if (child.top < paddingTop || child.bottom > height - paddingBottom) false else super.drawChild(canvas, child, drawingTime)
 }
@@ -187,6 +195,8 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         /** Verspätung in ganzen Minuten (Echtzeit gegenüber Fahrplan), 0 wenn pünktlich oder ohne Echtzeit. */
         fun delayMinutes(d: Departure): Int {
             if (!d.realtime) return 0
+            // Wenige Sekunden über eine Minutengrenze (13:36:00 → 13:35:59) sind keine Abweichung
+            if (kotlin.math.abs(d.time - d.planned) < 30_000L) return 0
             // Aus den angezeigten Uhrzeiten (auf volle Minuten abgeschnitten) rechnen, damit
             // „15:35 +1 15:36“ stimmt und nicht aus Sekunden gerundet „+2“ daneben steht.
             return (d.time.floorDiv(60_000L) - d.planned.floorDiv(60_000L)).toInt()
@@ -413,10 +423,16 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         }
     }
 
-    /** „15:35“ pünktlich, verspätet „15:35 +3 15:38“ (Plan, Abweichung, neue Zeit). */
+    /**
+     * Pünktlich „15:35 pünktlich“, abweichend „15:35 +3 15:38“ (Plan, Abweichung, neue Zeit), ohne
+     * Echtzeit „15:35 laut Plan“. Jede Fahrt sagt so selbst, ob ihre Zeit live ist, und auch eine
+     * Minute zu früh oder zu spät ist zu sehen: Danach richtet sich, wann man losgeht.
+     */
     private fun timeText(d: Departure): CharSequence {
+        if (!d.realtime) return timeFmt.format(Date(d.time)) + "  laut Plan"
         val m = delayMinutes(d)
-        if (m in -1..1) return timeFmt.format(Date(d.time))
+        if (m == 0) return SpannableStringBuilder(timeFmt.format(Date(d.time)))
+            .append(styled("  pünktlich", ForegroundColorSpan(Palette.moos)))
         val delay = if (m > 0) " +$m " else " −${-m} "
         return SpannableStringBuilder(timeFmt.format(Date(d.planned)))
             .append(styled(delay, ForegroundColorSpan(if (m > 0) Palette.ocker else Palette.moos), FontSpan(fonts.semibold)))
@@ -485,21 +501,20 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
 
         // Links: nächste Fahrt groß
         val big = if (first != null) {
-            bigDeparture(minutesUntil(first, now), first.realtime,
-                SpannableStringBuilder(timeText(first)).append(if (!first.realtime) "  laut Plan" else ""), scale)
+            bigDeparture(minutesUntil(first, now), first.realtime, timeText(first), scale)
         } else {
             bigDeparture(planNext!! - nowMin, false, "%02d:%02d  laut Plan".format((planNext / 60) % 24, planNext % 60), scale)
         }
         body.addView(big, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
 
-        // Rechts: Busplan oder die folgenden Abfahrten
+        // Rechts: Busplan mit den folgenden Abfahrten in Echtzeit darüber, ohne Fahrplan nur diese
         val later: View = if (plan != null) {
             val highlight: Int? = if (first != null) {
                 val planned = Math.floorDiv(first.planned - base, 60_000L).toInt()
                 // die Planzeit im Fahrplan suchen (±2 min Toleranz für Rundung)
                 plan.minByOrNull { kotlin.math.abs(it - planned) }?.takeIf { kotlin.math.abs(it - planned) <= 2 } ?: planned
             } else planNext
-            hourPlan(plan, highlight, nowMin, scale)
+            hourPlan(plan, highlight, nowMin, scale, liveRows(b, upcoming.drop(1), now, scale))
         } else {
             nextDepartures(b, upcoming.drop(1), now, scale)
         }
@@ -555,11 +570,34 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             col.addView(text(sz(15f), Palette.stein).apply {
                 text = SpannableStringBuilder(timeText(d))
                     .append(if (d.towards != b.towards) "  bis ${d.towards}" else "")
-                    .append(if (!d.realtime) "  laut Plan" else "")
                 setPadding(0, dp(sz(2f)), 0, 0)
             })
         }
         return col
+    }
+
+    /**
+     * Die folgenden Abfahrten in je einer Zeile über dem Busplan: „13 min  16:40 +4 16:44“.
+     * Der Busplan selbst kennt nur Planzeiten; ohne diese Zeilen sähe man Verspätungen erst,
+     * wenn der Bus der nächste ist.
+     */
+    private fun liveRows(b: LineBoard, deps: List<Departure>, now: Long, scale: Float): List<View> {
+        fun sz(v: Float) = v * scale
+        return deps.map { d ->
+            LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                isBaselineAligned = true
+                setPadding(0, dp(sz(3f)), 0, dp(sz(3f)))
+                addView(text(sz(20f), if (d.realtime) Palette.kalk else Palette.stein, fonts.medium).apply {
+                    text = duration(minutesUntil(d, now))
+                    minWidth = dp(sz(78f))
+                })
+                addView(text(sz(18f), Palette.stein).apply {
+                    text = SpannableStringBuilder(timeText(d))
+                        .append(if (d.towards != b.towards) "  bis ${d.towards}" else "")
+                })
+            }
+        }
     }
 
     /** Mitternacht (Wien) des Tages von [now]. */
@@ -571,8 +609,10 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
     /**
      * Busplan wie am Haltestellenaushang: je Zeile eine Stunde mit ihren Minuten, ab der
      * aktuellen Stunde. Die nächste erreichbare Fahrt ist moosgrün hinterlegt, Vergangenes blass.
+     * [live] sind die folgenden Abfahrten in Echtzeit. Sie stehen zuerst: Wird es eng, fallen
+     * Stunden des Busplans weg, nicht die Verspätungen.
      */
-    private fun hourPlan(plan: IntArray, highlight: Int?, nowMin: Int, scale: Float): View {
+    private fun hourPlan(plan: IntArray, highlight: Int?, nowMin: Int, scale: Float, live: List<View>): View {
         fun sz(v: Float) = v * scale
         val startHour = minOf(nowMin, highlight ?: nowMin) / 60
         val byHour = plan.filter { it / 60 >= startHour }.groupBy { it / 60 }.toSortedMap()
@@ -582,6 +622,11 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             else -> 2
         }
         val col = FitRowsColumn(ctx)
+        live.forEachIndexed { i, row ->
+            col.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                if (i == live.lastIndex) bottomMargin = dp(sz(8f))
+            })
+        }
         for ((hour, mins) in byHour.entries.take(maxRows)) {
             val size = sz(if (mins.size > 8) 17f else 20f)
             val sb = SpannableStringBuilder()

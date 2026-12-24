@@ -119,10 +119,13 @@ Tabellenziffern, damit Uhr und Minuten nicht springen.
 - Kopfzeile: Uhr und Datum links, Wetter rechts. Lange auf die Uhr drücken
   öffnet die Einstellungen.
 - Pro Linie und Richtung eine Tafel: links groß die Minuten bis zur nächsten
-  Abfahrt (moosgrün = Echtzeit, hell = nur Fahrplan, „laut Plan“), rechts der
-  Busplan bzw. ohne Fahrplandaten die zwei folgenden Abfahrten.
-- Verspätungen ab 2 Minuten: Planzeit, Verspätung in Ocker und neue Zeit,
-  z. B. „15:35 +3 15:38“.
+  Abfahrt (moosgrün = Echtzeit, hell = nur Fahrplan), rechts die zwei folgenden
+  Abfahrten und darunter der Busplan.
+- Jede Abfahrt sagt, ob ihre Zeit live ist: „15:35 pünktlich“, bei Verspätung ab
+  1 Minute Planzeit, Abweichung in Ocker und neue Zeit („15:35 +3 15:38“), ohne
+  eigene Prognose „15:35 laut Plan“. Zu früh steht als „15:35 −1 15:34“ da. Für
+  spätere Fahrten schicken die Wiener Linien oft nur die Planzeit; eine Prognose
+  kommt erst, wenn der Bus näher ist.
 - Störungen der angezeigten Linien erscheinen als ockerfarbene Leiste unten,
   gemeldeter Stau steht direkt in der Tafel.
 - Rechts unten: Akkustand, ob Strom anliegt und seit wann („lädt seit 14:00“,
@@ -136,8 +139,9 @@ Tabellenziffern, damit Uhr und Minuten nicht springen.
 ## Busplan
 
 Jede Tafel zeigt links die nächste Fahrt in Echtzeit (mit Verspätung), darüber
-bei eingestellter Gehzeit, wann man losgehen muss, und rechts den Fahrplan wie am
-Haltestellenaushang: je Zeile eine Stunde mit ihren Minuten. Die nächste
+bei eingestellter Gehzeit, wann man losgehen muss. Rechts stehen die zwei folgenden
+Fahrten in Echtzeit und darunter der Fahrplan wie am Haltestellenaushang: je Zeile
+eine Stunde mit ihren Minuten. Der Fahrplan enthält nur Planzeiten. Die nächste
 erreichbare Fahrt ist moosgrün hinterlegt, vergangene Fahrten sind blass.
 
 Die Fahrplandaten erzeugt der Workflow „Fahrplan aktualisieren“ täglich aus den
@@ -148,8 +152,8 @@ nicht, welche am Tablet gewählt sind. Die App lädt sie einmal am Tag.
 ## Jetzt losgehen
 
 In den Einstellungen lässt sich je Haltestelle die Gehzeit eintragen („Weg“).
-Die Tafel zeigt dann „In 4 min losgehen (15:31)“ bzw. „Jetzt losgehen!“ und
-blendet Abfahrten aus, die man zu Fuß nicht mehr erreicht.
+Die Tafel zeigt dann „In 4 min losgehen, um 15:31“ bzw. „Jetzt losgehen“,
+gerechnet mit der Echtzeit samt Verspätung, und blendet Abfahrten aus, die man zu Fuß nicht mehr erreicht.
 
 ## Wetter
 
