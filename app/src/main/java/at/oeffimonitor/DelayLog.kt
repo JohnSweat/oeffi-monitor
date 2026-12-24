@@ -21,6 +21,7 @@ object DelayLog {
 
     private val tracker = TripTracker { rbl, line, now -> Timetable.minutesAround(rbl, line, now) }
     private var store: TripStore? = null
+    private var lastSelection: Map<Int, Set<String>>? = null
     private var coverageSaved: Coverage? = null
     private val uploader = Executors.newSingleThreadExecutor()
     private val uploading = AtomicBoolean(false)
@@ -57,11 +58,17 @@ object DelayLog {
     }
 
     /** Läuft im Abfrage-Thread, nach jeder erfolgreichen Abfrage. */
-    fun record(context: Context, r: MonitorResult) {
+    fun record(context: Context, r: MonitorResult, selection: Map<Int, Set<String>>) {
         val c = context.applicationContext
         try {
             val now = r.fetchedAt + r.clockOffset
             val s = store(c)
+            if (selection != lastSelection) {
+                tracker.coverage?.let { s.addCoverage(it) }
+                tracker.reset()
+                lastSelection = selection
+                coverageSaved = null
+            }
             val before = tracker.coverage
             tracker.ingest(r.boards, r.trafficInfos, now).forEach { s.add(it) }
             val cov = tracker.coverage ?: return

@@ -69,6 +69,15 @@ class TripTrackerTest {
         assertNull("keine Verspätung behaupten", done.single().delayMinutes)
     }
 
+    @Test fun entfernteHaltestelleErzeugtKeineEintraege() {
+        plan = intArrayOf(730, 750)
+        poll(noon, noon + 5 * min) { listOf(dep(noon + 10 * min), dep(noon + 30 * min)) }
+        tracker.reset()
+        var t = noon + 5 * min + 20_000L
+        while (t <= noon + 60 * min) { done += tracker.ingest(emptyList(), emptyList(), t); t += 20_000L }
+        assertTrue(done.isEmpty())
+    }
+
     @Test fun kurzerAussetzerBeendetDieFahrtNicht() {
         val planned = noon + 5 * min
         val gone = noon + 2 * min

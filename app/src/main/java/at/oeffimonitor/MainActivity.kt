@@ -360,7 +360,7 @@ class MainActivity : Activity() {
             if (!outdated) {
                 result = r
                 lastError = null
-                DelayLog.record(this, r)
+                DelayLog.record(this, r, selection)
             }
         } catch (e: Exception) {
             outdated = generation != configGeneration

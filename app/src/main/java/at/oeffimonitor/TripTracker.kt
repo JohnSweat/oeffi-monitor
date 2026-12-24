@@ -105,6 +105,12 @@ class TripTracker(
     var coverage: Coverage? = null
         private set
 
+    /** Nach geänderter Auswahl: Entfernte Haltestellen dürfen nicht als verschwundene Fahrten erscheinen. */
+    fun reset() {
+        open.clear(); seen.clear(); names.clear(); infos.clear()
+        coverage = null
+    }
+
     /** Verarbeitet eine erfolgreiche Abfrage und liefert die damit abgeschlossenen Fahrten. */
     fun ingest(boards: List<LineBoard>, trafficInfos: List<TrafficInfo>, now: Long): List<TripRecord> {
         val before = coverage
