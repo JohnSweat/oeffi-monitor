@@ -127,7 +127,8 @@ Tabellenziffern, damit Uhr und Minuten nicht springen.
   spätere Fahrten schicken die Wiener Linien oft nur die Planzeit; eine Prognose
   kommt erst, wenn der Bus näher ist.
 - Störungen der angezeigten Linien erscheinen als ockerfarbene Leiste unten,
-  gemeldeter Stau steht direkt in der Tafel.
+  gemeldeter Stau steht direkt in der Tafel. Ist der Text zu lang für die Leiste,
+  zeigt Antippen alle Meldungen ungekürzt.
 - Rechts unten: Akkustand, ob Strom anliegt und seit wann („lädt seit 14:00“,
   „ohne Strom seit 22:00“), praktisch zum Einstellen einer Zeitschaltuhr.
   Ocker bei unter 20 % ohne Strom oder Akkutemperatur ab 40 °C.
@@ -182,8 +183,17 @@ auf GitHub jederzeit löschen.
 ## Jetzt losgehen
 
 In den Einstellungen lässt sich je Haltestelle die Gehzeit eintragen („Weg“).
-Die Tafel zeigt dann „In 4 min losgehen, um 15:31“ bzw. „Jetzt losgehen“,
-gerechnet mit der Echtzeit samt Verspätung, und blendet Abfahrten aus, die man zu Fuß nicht mehr erreicht.
+Die Tafel zeigt dann „In 4 min losgehen, um 15:31“, in der letzten Minute „Jetzt
+losgehen“, und blendet Abfahrten aus, die man zu Fuß nicht mehr erreicht. Auch die
+zwei folgenden Fahrten zeigen ihre Losgehzeit („los 15:46“). Gerechnet wird Abfahrt
+samt Verspätung minus Gehzeit.
+
+**Erinnerung:** „Erinnern“ oder „los 15:46“ antippen, die Schaltfläche wird
+moosgrün. Eine Minute vor dem spätesten Losgehen geht der Bildschirm an, „Jetzt
+losgehen“ füllt die Anzeige und ein Ton läuft bis zum Antippen, höchstens 30
+Sekunden. Ändert sich die Verspätung, verschiebt sich die Erinnerung mit, auch
+nachts. Nochmal antippen schaltet sie aus. Es gibt immer nur eine. Die
+Lautstärketasten stellen die Lautstärke (Wecker), probehören geht in den Einstellungen.
 
 ## Wetter
 
@@ -196,12 +206,16 @@ gerundet (etwa 1 km). Abschaltbar in den Einstellungen.
 ## Bildschirm aus ohne Berührung
 
 Nach 1 Minute ohne Berührung wird der Bildschirm schwarz und die Beleuchtung
-geht auf das Minimum. Antippen schaltet ihn wieder ein; dieses erste Antippen
-löst sonst nichts aus. Die Abfahrten werden im Hintergrund weiter geladen und
-sind beim Einschalten sofort aktuell. Die Zeit ist in den Einstellungen
-wählbar (nie, 1 bis 30 Minuten). Ganz ausgeschaltet wird der Bildschirm
-bewusst nicht, weil er dann nur noch auf die Ein-Taste reagiert. Solange die
-Einstellungen offen sind, bleibt er an.
+geht auf das Minimum. Er bleibt dunkel, bis man ihn weckt: durch Antippen, die
+Sperrtaste oder die Home-Taste (Home nur, wenn die App der Startbildschirm ist).
+Das erste Antippen löst sonst nichts aus. Von selbst geht er nur für eine gestellte
+Erinnerung an, auch nach einem Neustart oder automatischen Update bleibt er dunkel.
+Die Abfahrten werden im Hintergrund weiter geladen und sind sofort aktuell. Die Zeit
+ist in den Einstellungen wählbar (nie, 1 bis 30 Minuten).
+
+Ganz ausgeschaltet wird das Display bewusst nicht, weil es dann nicht mehr auf
+Berührung reagiert. Deshalb schaltet auch die Sperrtaste nur zwischen heller Anzeige
+und schwarzem Bildschirm um. Solange die Einstellungen offen sind, bleibt er an.
 
 ## Nachtmodus
 

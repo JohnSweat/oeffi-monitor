@@ -98,6 +98,11 @@ class Settings(context: Context) {
         }.toMap()
         set(v) = p.edit().putString("walk", v.filterValues { it > 0 }.entries.joinToString(";") { "${it.key}:${it.value}" }).apply()
 
+    /** Scharf gestellte Erinnerung zum Losgehen; übersteht Neustart und Update. */
+    var reminder: Reminder?
+        get() = Reminder.decode(p.getString("reminder", null))
+        set(v) = p.edit().putString("reminder", v?.encode()).apply()
+
     /** Liegt Stunde [hour] im Nachtfenster? Fenster über Mitternacht (23–6) werden unterstützt. */
     fun isNightHour(hour: Int): Boolean {
         val from = nightFrom

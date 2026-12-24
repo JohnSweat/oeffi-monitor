@@ -46,6 +46,12 @@ class MainActivity : Activity() {
         private const val UPDATE_FIRST_DELAY_MS = 2 * 60_000L
         /** Ab diesem Alter gelten die Daten als veraltet und werden nicht mehr als Abfahrten gezeigt. */
         private const val STALE_MS = 3 * 60_000L
+        /** Start ohne Zutun (Neustart, Update): Bildschirm bleibt dunkel. */
+        const val EXTRA_STANDBY = "standby"
+        /** So kurz nach dem Hochfahren gilt der Start als Startbildschirm nicht als Tastendruck. */
+        private const val BOOT_MS = 3 * 60_000L
+        /** Geht das Display so kurz nach dem Wecken wieder aus, nicht erneut dagegenhalten. */
+        private const val REWAKE_GUARD_MS = 1_500L
         /** Unabhängig von onResume, damit Pausen den Update-Takt nicht zurücksetzen. */
         private var nextUpdateCheck = android.os.SystemClock.elapsedRealtime() + UPDATE_FIRST_DELAY_MS
     }
@@ -71,6 +77,18 @@ class MainActivity : Activity() {
     private var lastTouch = android.os.SystemClock.elapsedRealtime()
     /** Bildschirm wegen fehlender Berührung aus (schwarz, Beleuchtung auf Minimum). */
     private var screenOff = false
+    /** Dunkel, bis jemand weckt (Sperrtaste, Neustart), unabhängig von der Zeit ohne Berührung. */
+    private var forcedOff = false
+    /** Steht die App vorne? Bleibt true, wenn sie nur pausiert, weil das Display ausging. */
+    private var inFront = false
+    private var lastScreenOn = -REWAKE_GUARD_MS
+    private var fingerDown = false
+    private var installCheckPending = false
+
+    private var reminder: Reminder? = null
+    /** Fällige Erinnerung, solange sie angezeigt wird. */
+    private var alert: Reminder? = null
+    private val tone = ReminderTone()
 
     @Volatile private var result: MonitorResult? = null
     @Volatile private var lastError: String? = null
@@ -156,7 +174,17 @@ class MainActivity : Activity() {
             return
         }
         ui = MonitorUi(this, Fonts.load(assets))
-        setContentView(ui.build(onLongPressHeader = { showSettings() }, onNightTap = { wakeUp() }))
+        setContentView(ui.build(
+            onLongPressHeader = { showSettings() },
+            onNightTap = { wakeUp() },
+            onTripTap = { b, d -> toggleReminder(b, d) },
+            onAlertTap = { dismissAlert() },
+        ))
+        // Lautstärketasten stellen die Lautstärke der Erinnerung
+        volumeControlStream = android.media.AudioManager.STREAM_ALARM
+        reminder = settings.reminder
+        if (savedInstanceState == null && startsUnattended(intent)) forcedOff = true
+        registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) })
         // Nur beim echten Start: Baut Android die Activity neu auf (z. B. Schriftgröße/Sprache
         // geändert), käme sonst das ursprüngliche Start-Intent von install.bat erneut und würde
         // die inzwischen am Tablet geänderten Haltestellen überschreiben.
@@ -169,6 +197,23 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         applyIntentConfig(intent)
+        if (safeMode) return
+        when {
+            // Fällige Erinnerung: weckt über checkReminder() selbst
+            intent.getBooleanExtra(ReminderAlarm.EXTRA, false) -> Unit
+            // Nach dem Hochfahren startet Android die App zweimal (Startbildschirm, dann BootReceiver)
+            intent.getBooleanExtra(EXTRA_STANDBY, false) -> Unit
+            // Home-Taste oder App-Symbol
+            else -> wakeUp()
+        }
+    }
+
+    /** Hat Android die App von selbst gestartet? Dann bleibt der Bildschirm dunkel. */
+    private fun startsUnattended(intent: Intent?): Boolean {
+        if (settings.rbls.isEmpty() || settings.screenOffMinutes <= 0) return false
+        if (intent?.getBooleanExtra(EXTRA_STANDBY, false) == true) return true
+        return intent?.hasCategory(Intent.CATEGORY_HOME) == true &&
+            android.os.SystemClock.elapsedRealtime() < BOOT_MS
     }
 
     /**
@@ -191,6 +236,8 @@ class MainActivity : Activity() {
     /** Nach dem Android-Installationsdialog prüfen, ob die Installation still abgebrochen wurde. */
     private val installCheck = Runnable {
         if (isFinishing || isDestroyed) return@Runnable
+        // Der Hinweis würde den dunklen Bildschirm einschalten: erst zeigen, wenn jemand weckt
+        if (isDark) { installCheckPending = true; return@Runnable }
         val msg = Updater.checkInstallOutcome(this) ?: return@Runnable
         AlertDialog.Builder(this, R.style.MonitorDialog)
             .setTitle("Update nicht installiert")
@@ -201,6 +248,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        inFront = true
         hideSystemUi()
         applyKiosk()
         // Kurz warten: Android braucht nach „INSTALLIEREN“ ein paar Sekunden, bevor das Ergebnis feststeht
@@ -217,6 +265,9 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        // Geht nur das Display aus, steht die App weiter vorne
+        if (powerManager.isInteractive) inFront = false
+        tone.stop()
         handler.removeCallbacks(ticker)
         handler.removeCallbacks(installCheck)
     }
@@ -225,6 +276,8 @@ class MainActivity : Activity() {
         // Ausstehende Posts (z. B. refresh() nach einer laufenden Abfrage) verwerfen,
         // sonst landen sie bei bereits gestoppten Executors.
         handler.removeCallbacksAndMessages(null)
+        tone.stop()
+        try { unregisterReceiver(screenReceiver) } catch (_: IllegalArgumentException) {}
         executor.shutdownNow()
         updateExecutor.shutdownNow()
         planExecutor.shutdownNow()
@@ -242,6 +295,9 @@ class MainActivity : Activity() {
      */
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
         lastTouch = android.os.SystemClock.elapsedRealtime()
+        fingerDown = ev.actionMasked != android.view.MotionEvent.ACTION_UP &&
+            ev.actionMasked != android.view.MotionEvent.ACTION_CANCEL
+        tone.stop()
         if (isDark && ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
             wakeUp()
             return true
@@ -260,8 +316,11 @@ class MainActivity : Activity() {
         val now = System.currentTimeMillis() + (result?.clockOffset ?: 0L)
         ui.showClock(now)
 
-        // Im Nachtmodus (Zeitfenster) keine Abfragen: spart Daten und schont die API
-        if (tick % Settings.REFRESH_SECONDS == 0 && !(isDark && nightWindowNow())) refresh()
+        checkReminder(now)
+
+        // Im Nachtmodus (Zeitfenster) keine Abfragen: spart Daten und schont die API.
+        // Mit scharfer Erinnerung schon, sonst ginge eine Verspätung an ihr vorbei.
+        if (tick % Settings.REFRESH_SECONDS == 0 && (reminder != null || !(isDark && nightWindowNow()))) refresh()
         if (android.os.SystemClock.elapsedRealtime() >= nextWeatherAt) refreshWeather()
         if (android.os.SystemClock.elapsedRealtime() >= nextPlanAt) refreshPlan()
         // Selbst-Update: 2 Minuten nach dem Start, danach stündlich
@@ -369,6 +428,7 @@ class MainActivity : Activity() {
             loading = false
             handler.post {
                 lastSignature = ""
+                updateReminder()
                 render()
                 // Einstellungen wurden während der Abfrage geändert: gleich neu laden
                 if (outdated) refresh()
@@ -382,6 +442,7 @@ class MainActivity : Activity() {
      */
     private fun checkForUpdate(interactive: Boolean, onDone: (() -> Unit)? = null): Boolean {
         if (updating || updateExecutor.isShutdown) return false
+        if (interactive) Updater.markRequested(this)
         // Ohne Device Owner braucht das Update eine Bestätigung am Tablet. Ist der Bildschirm
         // angeheftet, kann Android den Dialog nicht zeigen: bei manueller Suche Anheften lösen.
         if (interactive && !isDeviceOwner && inLockTask()) try { stopLockTask() } catch (_: Exception) {}
@@ -434,11 +495,13 @@ class MainActivity : Activity() {
         // Tafeln nur neu aufbauen, wenn sich etwas geändert hat
         val boards = r?.boards.orEmpty()
         val walk = settings.walkMinutes
-        val sig = walk.toString() + Timetable.version() + Timetable.minuteOfDay(now) + boards.joinToString("|") { b ->
+        val armed = reminder
+        val sig = walk.toString() + armed?.planned + armed?.rbl + armed?.line + Timetable.version() + Timetable.minuteOfDay(now) + boards.joinToString("|") { b ->
             b.rbl.toString() + b.line + b.towards + b.trafficJam + b.departures.filter { minutesUntil(it, now) >= 0 }
                 .take(3).joinToString(",") { "${minutesUntil(it, now)}${it.realtime}${it.towards}${delayMinutes(it)}" }
         } + (r == null) + stale + (lastError != null)
-        if (sig == lastSignature) return
+        // Nicht unter dem Finger neu aufbauen, sonst geht das Antippen einer Fahrt verloren
+        if (sig == lastSignature || fingerDown) return
         lastSignature = sig
 
         if (boards.isEmpty()) {
@@ -452,7 +515,67 @@ class MainActivity : Activity() {
             })
             return
         }
-        ui.showBoards(boards, now, walk) { rbl, line -> Timetable.minutesAround(rbl, line, now) }
+        ui.showBoards(boards, now, walk, { b, d -> armed?.matches(b, d) == true }) { rbl, line ->
+            Timetable.minutesAround(rbl, line, now)
+        }
+    }
+
+    // ---------------------------------------------------------------- Erinnerung zum Losgehen
+
+    private fun correctedNow() = System.currentTimeMillis() + (result?.clockOffset ?: 0L)
+
+    /** Erinnerung speichern (null = löschen) und den Android-Wecker nachstellen. */
+    private fun setReminder(r: Reminder?) {
+        if (r == reminder) return
+        val alarmChanged = r?.dueAt != reminder?.dueAt
+        reminder = r
+        settings.reminder = r
+        // 2 Sekunden Vorsprung für den Sekundentakt: Läuft die Anzeige, meldet sie sich selbst
+        if (alarmChanged) ReminderAlarm.set(this, r?.let { it.dueAt - (result?.clockOffset ?: 0L) + 2_000L })
+    }
+
+    /** Fahrt angetippt: Erinnerung stellen oder wieder ausschalten. Es gibt immer nur eine. */
+    private fun toggleReminder(b: LineBoard, d: Departure) {
+        val walk = settings.walkMinutes[b.rbl] ?: 0
+        val r = result ?: return
+        val new = Reminder.of(b, d, walk, r.fetchedAt + r.clockOffset)
+        when {
+            reminder?.matches(b, d) == true -> setReminder(null)
+            walk <= 0 -> toast("Für die Erinnerung zuerst den Weg eintragen: lange auf die Uhr drücken, dann „Weg“.")
+            correctedNow() >= new.dueAt -> toast("Für diese Fahrt musst du schon jetzt losgehen.")
+            else -> setReminder(new)
+        }
+        lastSignature = ""
+        render()
+    }
+
+    private fun toast(s: String) = android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_LONG).show()
+
+    /** Verspätung der gemerkten Fahrt übernehmen. */
+    private fun updateReminder() {
+        val r = result ?: return
+        reminder?.let { setReminder(it.updatedFrom(r)) }
+    }
+
+    private fun checkReminder(now: Long) {
+        // Ist der Bus weg, hat der Hinweis keinen Zweck mehr
+        alert?.let { if (now > it.time) dismissAlert() }
+        val r = reminder ?: return
+        if (now < r.dueAt) return
+        setReminder(null)
+        // Tablet war zur Losgehzeit aus und der Bus ist schon weg: nicht nachträglich läuten
+        if (now > r.time) return
+        alert = r
+        if (!powerManager.isInteractive) turnDisplayOn()
+        wakeUp()
+        ui.showAlert(r, now, stale = now - r.seenAt > STALE_MS)
+        tone.start()
+    }
+
+    private fun dismissAlert() {
+        alert = null
+        tone.stop()
+        ui.hideAlert()
     }
 
     // ---------------------------------------------------------------- Bildschirm
@@ -490,6 +613,9 @@ class MainActivity : Activity() {
      * nicht an, und der Bildschirm soll nicht mitten im Einstellen dunkel werden.
      */
     private fun screenOffDue(): Boolean {
+        if (forcedOff) return true
+        // Im Nachtmodus gelten nach dem Antippen die zugesagten 2 Minuten
+        if (nightNow() && android.os.SystemClock.elapsedRealtime() < wakeUntil) return false
         val minutes = settings.screenOffMinutes
         if (minutes <= 0) return false
         val now = android.os.SystemClock.elapsedRealtime()
@@ -497,15 +623,22 @@ class MainActivity : Activity() {
         return now - lastTouch >= minutes * 60_000L
     }
 
+    private fun nightNow() = nightWindowNow() ||
+        (settings.nightDim && settings.darkWhenNoDepartures && nothingWithinHour())
+
     private fun applyNightMode() {
         val awake = android.os.SystemClock.elapsedRealtime() < wakeUntil
-        val night = nightWindowNow() || (settings.nightDim && settings.darkWhenNoDepartures && nothingWithinHour())
+        val night = nightNow()
         val off = screenOffDue()
         screenOff = off
         val dark = (night && !awake) || off
         val wasDark = isDark
         isDark = dark
         // Bildschirm aus: ganz schwarz ohne Text; Nachtmodus wie eingestellt
+        if (dark && !wasDark) {
+            ui.hideInfoDetail()
+            dismissAlert()
+        }
         if (off) ui.showNightOverlay(true, hint = "") else ui.showNightOverlay(dark && settings.nightBlack)
         val lp = window.attributes
         // Ganz ausschalten geht nicht: Dann reagiert der Bildschirm nicht mehr auf Antippen,
@@ -562,11 +695,53 @@ class MainActivity : Activity() {
         ui.showBattery("Akku $pct %, $state$warn", warn = hot || (!plugged && pct <= 20))
     }
 
-    /** Antippen im Nachtmodus: 2 Minuten normal anzeigen. */
+    /** Bildschirm an: Berührung, Home-, Sperrtaste oder fällige Erinnerung. Nachts für 2 Minuten. */
     private fun wakeUp() {
-        wakeUntil = android.os.SystemClock.elapsedRealtime() + 2 * 60_000L
+        forcedOff = false
+        lastTouch = android.os.SystemClock.elapsedRealtime()
+        wakeUntil = lastTouch + 2 * 60_000L
         applyNightMode()
         render()
+        if (installCheckPending) {
+            installCheckPending = false
+            handler.post(installCheck)
+        }
+    }
+
+    private val powerManager get() = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+
+    /**
+     * Sperrtaste. Android schaltet das Display damit ganz aus, und dann reagiert es nicht mehr auf
+     * Berührung. Deshalb geht es gleich wieder an: war die Anzeige dunkel, wird sie hell, war sie
+     * hell, wird sie dunkel (schwarzer Bildschirm der App, der auf Berührung reagiert).
+     */
+    private val screenReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!inFront) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            val justNow = now - lastScreenOn < REWAKE_GUARD_MS
+            if (intent.action == Intent.ACTION_SCREEN_ON) {
+                // Display war wirklich aus und jemand hat es eingeschaltet
+                if (!justNow) wakeUp()
+                lastScreenOn = now
+                return
+            }
+            // Gleich nach dem Einschalten wieder aus (z. B. Hülle zu): nicht dagegenhalten
+            if (justNow) return
+            lastScreenOn = now
+            if (isDark) wakeUp() else { forcedOff = true; applyNightMode() }
+            turnDisplayOn()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun turnDisplayOn() {
+        try {
+            powerManager.newWakeLock(
+                android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK or android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "oeffimonitor:display",
+            ).acquire(3_000L)
+        } catch (_: Exception) {}
     }
 
     // ---------------------------------------------------------------- Kiosk
@@ -689,8 +864,21 @@ class MainActivity : Activity() {
         }
         box.addView(offPicker)
         box.addView(TextView(this).apply {
-            text = "Der Bildschirm wird schwarz. Antippen schaltet ihn wieder ein, die Abfahrten sind dann sofort aktuell."
+            text = "Der Bildschirm wird schwarz und bleibt es, bis du ihn antippst oder die Home- oder Sperrtaste drückst. " +
+                "Nur eine gestellte Erinnerung schaltet ihn von selbst ein."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        })
+
+        box.addView(label("Erinnerung zum Losgehen"))
+        box.addView(TextView(this).apply {
+            text = "Eine Fahrt auf der Tafel antippen. Wird es Zeit, geht der Bildschirm an und es ertönt ein Ton. " +
+                "Verspätet sich die Fahrt, verschiebt sich die Erinnerung mit. Nochmal antippen schaltet sie aus. " +
+                "Dafür muss oben der Weg eingetragen sein. Die Lautstärketasten stellen die Lautstärke."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        })
+        box.addView(Button(this).apply {
+            text = "Ton probehören"
+            setOnClickListener { tone.start(3_000L) }
         })
 
         box.addView(label("Nachtmodus"))
@@ -892,6 +1080,8 @@ class MainActivity : Activity() {
                 settings.darkWhenNoDepartures = noDeps.isChecked
                 settings.weatherEnabled = weatherBox.isChecked
                 settings.walkMinutes = walkWork.filterKeys { it in work.keys }
+                // Erinnerung an geänderte Gehzeit anpassen, ohne Haltestelle oder Weg entfällt sie
+                setReminder(reminder?.let { r -> settings.walkMinutes[r.rbl]?.let { r.copy(walk = it) } })
                 val newToken = if (logRemove.isChecked) "" else logToken.text.toString().ifBlank { null }
                 if (newToken != null || logRepo.text.toString().trim() != DelayLog.repo(this)) {
                     DelayLog.configure(this, logRepo.text.toString(), newToken)
