@@ -195,6 +195,8 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         /** Verspätung in ganzen Minuten (Echtzeit gegenüber Fahrplan), 0 wenn pünktlich oder ohne Echtzeit. */
         fun delayMinutes(d: Departure): Int {
             if (!d.realtime) return 0
+            // Wenige Sekunden über eine Minutengrenze (13:36:00 → 13:35:59) sind keine Abweichung
+            if (kotlin.math.abs(d.time - d.planned) < 30_000L) return 0
             // Aus den angezeigten Uhrzeiten (auf volle Minuten abgeschnitten) rechnen, damit
             // „15:35 +1 15:36“ stimmt und nicht aus Sekunden gerundet „+2“ daneben steht.
             return (d.time.floorDiv(60_000L) - d.planned.floorDiv(60_000L)).toInt()

@@ -123,7 +123,9 @@ Tabellenziffern, damit Uhr und Minuten nicht springen.
   Abfahrten und darunter der Busplan.
 - Jede Abfahrt sagt, ob ihre Zeit live ist: „15:35 pünktlich“, bei Verspätung ab
   1 Minute Planzeit, Abweichung in Ocker und neue Zeit („15:35 +3 15:38“), ohne
-  Echtzeitdaten „15:35 laut Plan“. Zu früh steht als „15:35 −1 15:34“ da.
+  eigene Prognose „15:35 laut Plan“. Zu früh steht als „15:35 −1 15:34“ da. Für
+  spätere Fahrten schicken die Wiener Linien oft nur die Planzeit; eine Prognose
+  kommt erst, wenn der Bus näher ist.
 - Störungen der angezeigten Linien erscheinen als ockerfarbene Leiste unten,
   gemeldeter Stau steht direkt in der Tafel.
 - Rechts unten: Akkustand, ob Strom anliegt und seit wann („lädt seit 14:00“,

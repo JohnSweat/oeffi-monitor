@@ -7,7 +7,10 @@ import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-/** Eine Abfahrt. [time] ist ein Zeitstempel in Millisekunden (Echtzeit, sonst Fahrplan). */
+/**
+ * Eine Abfahrt. [time] ist ein Zeitstempel in Millisekunden (Echtzeit, sonst Fahrplan).
+ * [realtime] nur, wenn es eine eigene Prognose gibt, nicht bei einer Kopie der Planzeit.
+ */
 data class Departure(
     val time: Long,
     val planned: Long,
@@ -110,7 +113,10 @@ object WlApi {
                     deps += Departure(
                         time = t,
                         planned = planned ?: t,
-                        realtime = real != null,
+                        // Solange es keine Prognose gibt, liefert die API timeReal als sekundengenaue
+                        // Kopie von timePlanned (bei Fahrten in 50 min fast immer). Das ist keine
+                        // Echtzeit; die Anzeige darf dann nicht „pünktlich“ behaupten.
+                        realtime = real != null && real != planned,
                         countdown = countdown,
                         towards = cleanTowards(if (vTowards.isNullOrBlank()) towards else vTowards),
                     )
