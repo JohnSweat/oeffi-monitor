@@ -43,19 +43,21 @@ object TripReport {
         val dayKey = fmt("yyyy-MM-dd")
         val trips = data.trips.groupBy { dayKey.format(it.planned) }
         val coverage = data.coverage.groupBy { dayKey.format(it.from) }
-        for (day in (trips.keys + coverage.keys).sortedDescending()) {
-            append(day(trips[day].orEmpty(), coverage[day].orEmpty()))
+        val notices = data.notices.groupBy { dayKey.format(it.from) }
+        for (day in (trips.keys + coverage.keys + notices.keys).sortedDescending()) {
+            append(day(trips[day].orEmpty(), coverage[day].orEmpty(), notices[day].orEmpty()))
         }
     }
 
-    private fun day(trips: List<TripRecord>, coverage: List<Coverage>): String = buildString {
-        val any = trips.firstOrNull()?.planned ?: coverage.first().from
+    /** Ende um Mitternacht als 24:00 schreiben. */
+    private fun span(from: Long, to: Long) =
+        hm(from) + "–" + if (to == TripTracker.timeAt(from, 24 * 60)) "24:00" else hm(to)
+
+    private fun day(trips: List<TripRecord>, coverage: List<Coverage>, notices: List<LineNotice>): String = buildString {
+        val any = trips.firstOrNull()?.planned ?: coverage.firstOrNull()?.from ?: notices.first().from
         append("\n## ${fmt("EEEE, dd.MM.yyyy").format(any)}\n\n")
         append("Beobachtet: ")
-        append(if (coverage.isEmpty()) "keine Angabe" else coverage.joinToString(", ") {
-            // Ende um Mitternacht als 24:00 schreiben
-            hm(it.from) + "–" + if (it.to == TripTracker.timeAt(it.from, 24 * 60)) "24:00" else hm(it.to)
-        })
+        append(if (coverage.isEmpty()) "keine Angabe" else coverage.joinToString(", ") { span(it.from, it.to) })
         append(". Fahrten mit Prognose: ${trips.count { it.status == TripStatus.FORECAST }}")
         val planOnly = trips.count { it.status == TripStatus.PLAN_ONLY }
         if (planOnly > 0) append(", nur mit Planzeit: $planOnly")
@@ -64,11 +66,23 @@ object TripReport {
         val late = trips.filter { (it.delayMinutes ?: 0) >= LATE_MINUTES }
         if (late.isEmpty()) append("Keine beobachtete Fahrt war laut Prognose $LATE_MINUTES Minuten oder mehr zu spät.\n")
         else {
-            append("| Planzeit | Prognose | Zu spät | Linie | Haltestelle | Richtung | Gemeldet zur selben Zeit |\n")
+            append("| Planzeit | Prognose | Zu spät | Linie | Haltestelle | Richtung | Offizielle Meldung zur selben Zeit |\n")
             append("|---|---|---:|---|---|---|---|\n")
             for (t in late) {
                 append("| ${hm(t.planned)} | ${hm(t.forecast!!)} | **${t.delayMinutes} min** | ${cell(t.line)} | ")
                 append("${cell(t.stop)} | ${cell(t.towards)} | ${cell(reason(t))} |\n")
+            }
+        }
+
+        if (notices.isNotEmpty()) {
+            append("\n**Offizielle Meldungen der Wiener Linien** (gelten für die Linie, nicht für einen bestimmten Bus):\n\n")
+            append("| Veröffentlicht | Linie | Grund | Wortlaut | Störung von–bis | In den Live-Daten |\n|---|---|---|---|---|---|\n")
+            for (n in notices.sortedWith(compareBy({ it.created ?: it.from }, { it.line }))) {
+                fun t(x: Long?) = x?.let { TripTracker.clock(it, n.from) }
+                val changed = t(n.updated).takeIf { it != t(n.created) }?.let { ", geändert $it" }.orEmpty()
+                append("| ${t(n.created)?.plus(changed) ?: "keine Angabe"} | ${cell(n.line)} | ${cell(n.reason)} | ${cell(n.text)} | ")
+                append(if (n.start == null && n.end == null) "keine Angabe" else "${t(n.start) ?: "?"}–${t(n.end) ?: "?"}")
+                append(" | ${span(n.from, n.to)} |\n")
             }
         }
 
@@ -100,13 +114,16 @@ object TripReport {
 - **Prognose:** die letzte Abfahrtszeit, die die Wiener Linien vor der Abfahrt gemeldet haben. Das Tablet fragt
   etwa alle 20 Sekunden ab. Es ist **keine gemessene Abfahrt**.
 - **Zu spät:** Prognose minus Planzeit in vollen Minuten, abgerundet. Die Tabelle zeigt Fahrten ab $LATE_MINUTES Minuten.
-- **Gemeldet zur selben Zeit:** Störungsmeldungen der Wiener Linien für diese Linie und Stau in der Zufahrt. Dass
+- **Offizielle Meldung zur selben Zeit:** Störungsmeldungen der Wiener Linien für diese Linie und Stau in der Zufahrt. Dass
   genau das die Verspätung verursacht hat, geht aus den Daten nicht hervor. Ohne Meldung steht dort „kein Grund gemeldet“.
+- **Offizielle Meldungen:** alle Störungsmeldungen der Wiener Linien zu den gewählten Linien, auch wenn kein Bus zu
+  spät war. Veröffentlichung, Änderung und Dauer der Störung sind Angaben der Wiener Linien. „In den Live-Daten“
+  sagt, wann das Tablet die Meldung gesehen hat. Ändert sich der Wortlaut, steht er als eigene Zeile da.
 - **Nur mit Planzeit:** Bis zur Abfahrt kam keine eigene Prognose. Ob der Bus pünktlich, verspätet oder gar nicht
   fuhr, ist unbekannt.
 - **Ungeklärt:** Die Fahrt steht im Fahrplan, fehlte aber in den Live-Daten, oder sie verschwand dort vor der
   Abfahrt. Das kann ein Ausfall sein, aber auch eine Abweichung in den Daten.
-- **Beobachtet:** Außerhalb dieser Zeiten wurde nicht abgefragt, zum Beispiel im Nachtmodus oder ohne WLAN.
+- **Beobachtet:** Außerhalb dieser Zeiten kamen keine Daten an, zum Beispiel ohne Strom oder WLAN.
 
 ## Für eine Beschwerde
 

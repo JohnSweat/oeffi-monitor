@@ -433,6 +433,11 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             para(26f, Palette.ocker, fonts.medium, 22f, lines + ti.title)
             // Die Wiener Linien schicken Titel und Beschreibung oft gleichlautend
             if (ti.description.isNotEmpty() && ti.description != ti.title) para(22f, Palette.kalk, fonts.regular, 6f, ti.description)
+            if (ti.created != null) {
+                val today = System.currentTimeMillis()
+                val changed = ti.updated?.takeIf { it != ti.created }?.let { ", geändert " + TripTracker.clock(it, today) }.orEmpty()
+                para(18f, Palette.stein, fonts.regular, 6f, "Veröffentlicht " + TripTracker.clock(ti.created, today) + changed)
+            }
         }
         infoDetail.removeAllViews()
         infoDetail.addView(col, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -520,9 +525,10 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
      * sonst nicht auf ein kleines Tablet: ab 5 Tafeln drei Spalten, ab der dritten Zeile kleiner.
      * @param walk Gehzeit je RBL in Minuten
      * @param armed Ist für diese Fahrt eine Erinnerung gestellt?
+     * @param reasonsFor was die Wiener Linien für eine Linie gerade melden, z. B. „Falschparker (Ort)“
      * @param planFor Fahrplan (Minuten ab Mitternacht) je RBL und Linie, null ohne Fahrplan
      */
-    fun showBoards(boards: List<LineBoard>, now: Long, walk: Map<Int, Int>, armed: (LineBoard, Departure) -> Boolean = { _, _ -> false }, planFor: (Int, String) -> IntArray?) {
+    fun showBoards(boards: List<LineBoard>, now: Long, walk: Map<Int, Int>, armed: (LineBoard, Departure) -> Boolean = { _, _ -> false }, reasonsFor: (String) -> List<TrafficInfo> = { emptyList() }, planFor: (Int, String) -> IntArray?) {
         grid.removeAllViews()
         val cols = when {
             boards.size == 1 -> 1
@@ -536,7 +542,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         boards.chunked(cols).forEach { rowBoards ->
             val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
             rowBoards.forEachIndexed { i, b ->
-                row.addView(panel(b, now, scale, maxDeps, walk[b.rbl] ?: 0, armed, planFor), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                row.addView(panel(b, now, scale, maxDeps, walk[b.rbl] ?: 0, armed, reasonsFor(b.line), planFor), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
                     if (i > 0) leftMargin = gap
                 })
             }
@@ -570,7 +576,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
      * Eine Tafel: Linie und Ziel oben, darunter links groß die nächste Fahrt in Minuten und
      * rechts, was danach kommt (Busplan nach Stunden oder die nächsten Abfahrten).
      */
-    private fun panel(b: LineBoard, now: Long, scale: Float, maxDeps: Int, walk: Int, armed: (LineBoard, Departure) -> Boolean, planFor: (Int, String) -> IntArray?): View {
+    private fun panel(b: LineBoard, now: Long, scale: Float, maxDeps: Int, walk: Int, armed: (LineBoard, Departure) -> Boolean, reasons: List<TrafficInfo>, planFor: (Int, String) -> IntArray?): View {
         fun sz(v: Float) = v * scale
         val p = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -597,6 +603,14 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         })
         head.addView(names, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         p.addView(head)
+
+        // Gilt für die ganze Linie, daher im Kopf und nicht bei einer Fahrt. Voller Text in der Störungsleiste.
+        if (reasons.isNotEmpty()) p.addView(text(sz(17f), Palette.ocker, fonts.medium).apply {
+            text = "Linie ${b.line}, gemeldet " + reasons.joinToString("; ") { ti ->
+                (ti.created?.let { TripTracker.clock(it, now) + ": " } ?: "") + ti.reasonText
+            }
+            setPadding(0, dp(sz(8f)), 0, 0)
+        })
 
         // Mit Gehzeit: nur Abfahrten, die man zu Fuß noch erreicht
         val upcoming = b.departures.filter { minutesUntil(it, now) >= maxOf(0, walk) }.take(maxDeps)

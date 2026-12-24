@@ -5,13 +5,16 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 
-/** Inhalt eines Monats: Fahrten und Beobachtungszeiten. */
-data class MonthData(val trips: List<TripRecord>, val coverage: List<Coverage>) {
+/** Inhalt eines Monats: Fahrten, Beobachtungszeiten und Störungsmeldungen (tageweise). */
+data class MonthData(val trips: List<TripRecord>, val coverage: List<Coverage>, val notices: List<LineNotice> = emptyList()) {
     /** Vereinigt zwei Stände; bei derselben Fahrt gilt der Eintrag aus [newer]. */
     fun merge(newer: MonthData) = MonthData(
         (trips + newer.trips).associateBy { it.key }.values.sortedWith(compareBy({ it.planned }, { it.line }, { it.rbl })),
         // Derselbe Zeitraum wird laufend verlängert: je Beginn gilt das späteste Ende
         (coverage + newer.coverage).groupBy { it.from }.map { (from, c) -> Coverage(from, c.maxOf { it.to }) }.sortedBy { it.from },
+        (notices + newer.notices).groupBy { it.key to TripTracker.timeAt(it.from, 0) }.values
+            .map { n -> n.last().copy(from = n.minOf { it.from }, to = n.maxOf { it.to }) }
+            .sortedWith(compareBy({ it.from }, { it.line }, { it.id })),
     )
 }
 
@@ -20,6 +23,8 @@ object TripCsv {
     const val TRIPS_HEADER = "Planzeit;Linie;Haltepunkt;Haltestelle;Richtung;Status;Letzte Prognose;" +
         "Abweichung in Sekunden;Zuletzt in Live-Daten;Stau gemeldet;Gemeldete Störungen"
     const val COVERAGE_HEADER = "Beobachtet von;Beobachtet bis"
+    const val NOTICES_HEADER = "Gemeldet von;Gemeldet bis;Linie;Grund;Meldung der Wiener Linien;Veröffentlicht;Zuletzt geändert;" +
+        "Störung von;Störung bis;Kennung"
 
     private fun fmt() = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US).apply { timeZone = TimeZone.getTimeZone("Europe/Vienna") }
     private fun time(t: Long?) = t?.let { fmt().format(it) }.orEmpty()
@@ -58,6 +63,9 @@ object TripCsv {
 
     fun row(c: Coverage): String = time(c.from) + ";" + time(c.to)
 
+    fun row(n: LineNotice): String =
+        listOf(time(n.from), time(n.to), n.line, n.reason, n.text, time(n.created), time(n.updated), time(n.start), time(n.end), n.id).joinToString(";") { quote(it) }
+
     /** Unlesbare Zeilen (z. B. nach Stromausfall halb geschrieben) werden übersprungen. */
     fun parseTrips(text: String): List<TripRecord> = text.lineSequence().mapNotNull { l ->
         val f = split(l.trimEnd('\r'))
@@ -77,6 +85,17 @@ object TripCsv {
         Coverage(from, parseTime(f.getOrNull(1)) ?: return@mapNotNull null)
     }.toList()
 
+    fun parseNotices(text: String): List<LineNotice> = text.lineSequence().mapNotNull { l ->
+        val f = split(l.trimEnd('\r'))
+        if (f.size < 10) return@mapNotNull null
+        LineNotice(
+            from = parseTime(f[0]) ?: return@mapNotNull null, to = parseTime(f[1]) ?: return@mapNotNull null,
+            line = f[2], reason = f[3], text = f[4], id = f[9],
+            created = parseTime(f[5]), updated = parseTime(f[6]), start = parseTime(f[7]), end = parseTime(f[8]),
+        )
+    }.toList()
+
+    fun notices(m: MonthData) = (listOf(NOTICES_HEADER) + m.notices.map { row(it) }).joinToString("\n", postfix = "\n")
     fun trips(m: MonthData) = (listOf(TRIPS_HEADER) + m.trips.map { row(it) }).joinToString("\n", postfix = "\n")
     fun coverage(m: MonthData) = (listOf(COVERAGE_HEADER) + m.coverage.map { row(it) }).joinToString("\n", postfix = "\n")
 }
@@ -91,9 +110,11 @@ class TripStore(private val dir: File) {
 
     private fun tripsFile(month: String) = File(dir, "fahrten-$month.csv")
     private fun coverageFile(month: String) = File(dir, "beobachtung-$month.csv")
+    private fun noticesFile(month: String) = File(dir, "stoerungen-$month.csv")
     /** Liegt neben den Daten, solange der Monat noch nicht vollständig übertragen ist. */
     private fun dirtyFile(month: String) = File(dir, "offen-$month")
     private var coverageWrittenTo = 0L
+    private val noticeWrittenTo = HashMap<String, Long>()
 
     private fun append(f: File, header: String, row: String) {
         dir.mkdirs()
@@ -107,26 +128,49 @@ class TripStore(private val dir: File) {
         dirtyFile(m).createNewFile()
     }
 
-    /** Schreibt den laufenden Beobachtungszeitraum, an Mitternacht geteilt. */
-    @Synchronized fun addCoverage(c: Coverage) {
-        var from = c.from
-        while (from <= c.to) {
+    /** Teilt einen Zeitraum an Mitternacht. */
+    private inline fun eachDay(start: Long, end: Long, block: (from: Long, to: Long) -> Unit) {
+        var from = start
+        while (from <= end) {
             val nextDay = TripTracker.timeAt(from, 24 * 60)
-            val to = minOf(c.to, nextDay)
+            block(from, minOf(end, nextDay))
+            from = nextDay
+        }
+    }
+
+    /** Schreibt den laufenden Beobachtungszeitraum. */
+    @Synchronized fun addCoverage(c: Coverage) {
+        eachDay(c.from, c.to) { from, to ->
             if (to > coverageWrittenTo && to > from) {
                 val m = month(from)
                 append(coverageFile(m), TripCsv.COVERAGE_HEADER, TripCsv.row(Coverage(from, to)))
                 dirtyFile(m).createNewFile()
             }
-            from = nextDay
         }
         coverageWrittenTo = c.to
+    }
+
+    /** Schreibt neue oder weiter bestehende Störungsmeldungen. */
+    @Synchronized fun addNotices(notices: List<LineNotice>) {
+        for (n in notices) {
+            val written = noticeWrittenTo[n.key] ?: 0L
+            if (n.to <= written) continue
+            eachDay(n.from, n.to) { from, to ->
+                if (to > written) {
+                    val m = month(from)
+                    append(noticesFile(m), TripCsv.NOTICES_HEADER, TripCsv.row(n.copy(from = from, to = to)))
+                    dirtyFile(m).createNewFile()
+                }
+            }
+            noticeWrittenTo[n.key] = n.to
+        }
     }
 
     @Synchronized fun read(month: String): MonthData {
         fun text(f: File) = if (f.exists()) f.readText() else ""
         return MonthData(emptyList(), emptyList())
-            .merge(MonthData(TripCsv.parseTrips(text(tripsFile(month))), TripCsv.parseCoverage(text(coverageFile(month)))))
+            .merge(MonthData(TripCsv.parseTrips(text(tripsFile(month))), TripCsv.parseCoverage(text(coverageFile(month))),
+                TripCsv.parseNotices(text(noticesFile(month)))))
     }
 
     @Synchronized fun dirtyMonths(): List<String> =
@@ -148,6 +192,7 @@ class TripStore(private val dir: File) {
         dir.mkdirs()
         write(tripsFile(month), TripCsv.trips(merged))
         write(coverageFile(month), TripCsv.coverage(merged))
+        write(noticesFile(month), TripCsv.notices(merged))
         if (merged == uploaded) dirtyFile(month).delete()
     }
 

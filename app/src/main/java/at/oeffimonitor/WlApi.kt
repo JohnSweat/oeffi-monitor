@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -29,6 +30,7 @@ data class LineBoard(
     val departures: List<Departure>,
 )
 
+/** Eine Störungsmeldung der Wiener Linien. Zeiten nur, wenn sie belegt sind (siehe [WlApi.fetchTrafficInfos]). */
 data class TrafficInfo(
     val title: String,
     val description: String,
@@ -38,7 +40,37 @@ data class TrafficInfo(
     val location: String = "",
     val start: Long? = null,
     val end: Long? = null,
-)
+    /** Kennung der Meldung; bleibt gleich, wenn die Wiener Linien Text oder Zeiten ändern. */
+    val id: String = "",
+    /** Wann die Wiener Linien die Meldung erstellt und zuletzt geändert haben. */
+    val created: Long? = null,
+    val updated: Long? = null,
+) {
+    fun concerns(line: String) = lines.any { it.equals(line, ignoreCase = true) }
+
+    /** Kurzer Grund im Wortlaut der Wiener Linien, z. B. „Falschparker (Blindengasse)“. */
+    val reasonText: String
+        get() {
+            val text = reason.ifEmpty { title.trim().replace(Regex("\\s*\\n\\s*"), ", ") }
+            return if (location.isEmpty() || text.contains(location)) text else "$text ($location)"
+        }
+
+    companion object {
+        /**
+         * Zur selben Störung gibt es neben der Meldung der Leitstelle („Falschparker“) oft viele
+         * Kurztexte der Haltestellenanzeigen („Fahrtbehinderung, Falschparker“). Die fallen weg.
+         */
+        fun withoutRepeats(infos: Collection<TrafficInfo>): List<TrafficInfo> {
+            val full = infos.filter { it.reason.isNotEmpty() }
+            return infos.filter { t -> t.reasonText.isNotBlank() && (t.reason.isNotEmpty() || full.none { f -> t.reasonText.contains(f.reason) && f.lines.any(t::concerns) }) }
+                .distinctBy { if (it.reason.isNotEmpty()) it.id + it.reasonText else it.reasonText + it.lines }
+        }
+
+        /** Was die Wiener Linien für [line] gerade melden. Gilt für die Linie, nicht für einen bestimmten Bus. */
+        fun active(infos: Collection<TrafficInfo>, line: String, now: Long): List<TrafficInfo> =
+            withoutRepeats(infos.filter { it.concerns(line) && (it.start ?: now) <= now && (it.end ?: now) >= now })
+    }
+}
 
 data class MonitorResult(
     val boards: List<LineBoard>,
@@ -54,6 +86,7 @@ data class MonitorResult(
  */
 object WlApi {
     private const val BASE = "https://www.wienerlinien.at/ogd_realtime/monitor"
+    private const val INFOS = "https://www.wienerlinien.at/ogd_realtime/trafficInfoList"
 
     private fun parseTime(s: String?): Long? {
         if (s.isNullOrBlank()) return null
@@ -67,19 +100,22 @@ object WlApi {
             rbls.forEach { append("stopId=").append(it).append('&') }
             append("activateTrafficInfo=stoerungkurz&activateTrafficInfo=stoerunglang")
         }
-        val conn = URL("$BASE?$query").openConnection() as HttpURLConnection
+        return parse(get("$BASE?$query"), rbls, show)
+    }
+
+    private fun get(url: String): String {
+        val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 10_000
         conn.readTimeout = 15_000
         conn.setRequestProperty("User-Agent", "OeffiMonitor/1.0 (Android)")
         conn.setRequestProperty("Accept", "application/json")
-        val body = try {
+        return try {
             val code = conn.responseCode
             if (code != 200) throw RuntimeException("HTTP $code")
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         } finally {
             conn.disconnect()
         }
-        return parse(body, rbls, show)
     }
 
     fun parse(body: String, rbls: List<Int>, show: (rbl: Int, line: String) -> Boolean): MonitorResult {
@@ -136,17 +172,41 @@ object WlApi {
         // Reihenfolge wie in der Konfiguration, innerhalb einer RBL nach Linie
         boards.sortWith(compareBy<LineBoard>({ rbls.indexOf(it.rbl).let { idx -> if (idx < 0) 999 else idx } }, { it.line }))
 
+        // Die Zeiten der Meldungen sind in dieser Abfrage nicht verlässlich, siehe fetchTrafficInfos
+        val infos = parseTrafficInfos(data, boards.map { it.line }.toSet(), rbls)
+            .map { it.copy(start = null, end = null, created = null, updated = null) }
+        return MonitorResult(boards, infos, offset, now)
+    }
+
+    /**
+     * Störungsmeldungen für [lines] mit Veröffentlichungszeit. Eigene Abfrage, weil die
+     * Abfahrtsabfrage dieselben Zeiten um eine Stunde zu spät liefert: Am 24.12.2026 stand dort
+     * um 20:33 Uhr als letzte Änderung 21:01, in dieser Liste 20:01.
+     */
+    fun fetchTrafficInfos(lines: Set<String>, rbls: List<Int>): List<TrafficInfo> {
+        if (lines.isEmpty()) return emptyList()
+        val query = lines.joinToString("") { "relatedLine=" + URLEncoder.encode(it, "UTF-8") + "&" }
+        val root = JSONObject(get("$INFOS?${query}name=stoerunglang&name=stoerungkurz"))
+        val code = root.optJSONObject("message")?.optInt("messageCode", -1) ?: -1
+        if (code != 1) throw RuntimeException("API-Fehler $code")
+        return parseTrafficInfos(root.optJSONObject("data") ?: JSONObject(), lines, rbls)
+    }
+
+    fun parseTrafficInfos(data: JSONObject, shown: Set<String>, rbls: List<Int>): List<TrafficInfo> {
         val infos = mutableListOf<TrafficInfo>()
         val tis = data.optJSONArray("trafficInfos") ?: JSONArray()
-        val shownLines = boards.map { it.line.uppercase() }.toSet()
         for (i in 0 until tis.length()) {
             val ti = tis.getJSONObject(i)
+            if (ti.optString("status") == "resolved") continue
             val related = mutableListOf<String>()
             ti.optJSONArray("relatedLines")?.let { arr -> for (k in 0 until arr.length()) related += arr.optString(k) }
             val relatedStops = mutableSetOf<Int>()
             ti.optJSONArray("relatedStops")?.let { arr -> for (k in 0 until arr.length()) relatedStops += arr.optInt(k) }
-            val relevant = related.any { it.uppercase() in shownLines } || relatedStops.any { it in rbls } ||
-                (related.isEmpty() && relatedStops.isEmpty())
+            val atStop = relatedStops.any { it in rbls }
+            // Kurztexte (Kategorie 3) gelten nur für die Anzeige der genannten Haltestellen
+            val otherStopOnly = ti.optInt("refTrafficInfoCategoryId") == 3 && relatedStops.isNotEmpty() && !atStop
+            val relevant = !otherStopOnly && (related.any { r -> shown.any { it.equals(r, ignoreCase = true) } } || atStop ||
+                (related.isEmpty() && relatedStops.isEmpty()))
             if (!relevant) continue
             val time = ti.optJSONObject("time")
             infos += TrafficInfo(
@@ -158,9 +218,13 @@ object WlApi {
                 location = ti.optString("location").trim(),
                 start = parseTime(time?.optString("start")),
                 end = parseTime(time?.optString("end")),
+                id = ti.optString("name"),
+                created = parseTime(time?.optString("created")),
+                // Die Doku schreibt „lastupdate“, geliefert wird „lastUpdate“
+                updated = parseTime(time?.optString("lastUpdate")?.ifEmpty { null } ?: time?.optString("lastupdate")),
             )
         }
-        return MonitorResult(boards, infos.distinctBy { it.title + it.description }, offset, now)
+        return TrafficInfo.withoutRepeats(infos)
     }
 
     /** Die API liefert Ziele manchmal in Großbuchstaben, z. B. "KARLSPLATZ U". */

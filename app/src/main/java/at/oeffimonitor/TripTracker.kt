@@ -1,5 +1,6 @@
 package at.oeffimonitor
 
+import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
@@ -50,6 +51,28 @@ data class TripRecord(
 data class Coverage(val from: Long, val to: Long)
 
 /**
+ * Eine Störungsmeldung der Wiener Linien für eine Linie. [from] und [to] sagen, wann sie in den
+ * Live-Daten stand, nicht, wie lange die Störung dauerte.
+ */
+data class LineNotice(
+    val id: String,
+    val line: String,
+    val reason: String,
+    /** Wortlaut der Wiener Linien. */
+    val text: String,
+    val from: Long,
+    val to: Long,
+    /** Laut Wiener Linien: Meldung erstellt, zuletzt geändert, Störung von … bis. */
+    val created: Long? = null,
+    val updated: Long? = null,
+    val start: Long? = null,
+    val end: Long? = null,
+) {
+    /** Ändern die Wiener Linien Grund oder Wortlaut, ist das ein eigener Eintrag. */
+    val key: String get() = "$id|$line|$reason|$text"
+}
+
+/**
  * Verfolgt aus den laufenden Abfragen jede Fahrt bis zu ihrer Abfahrt und hält fest, was die
  * Wiener Linien zuletzt gemeldet haben. Rechnet nur mit gemeldeten Werten, schätzt nichts.
  * Kennt weder Android noch Dateien, damit sich die Regeln einzeln testen lassen.
@@ -73,6 +96,11 @@ class TripTracker(
         private const val KEEP_MS = 3 * 60 * 60_000L
         private val vienna: TimeZone = TimeZone.getTimeZone("Europe/Vienna")
 
+        /** „19:55“, an einem anderen Tag als [day] „23.12., 19:55“. */
+        fun clock(t: Long, day: Long): String =
+            SimpleDateFormat(if (timeAt(t, 0) == timeAt(day, 0)) "HH:mm" else "dd.MM., HH:mm", Locale.GERMAN)
+                .apply { timeZone = vienna }.format(t)
+
         /** Zeitstempel für Minute [minute] (auch negativ oder ab 1440) des Wiener Kalendertags von [day]. */
         fun timeAt(day: Long, minute: Int): Long = Calendar.getInstance(vienna, Locale.GERMAN).apply {
             timeInMillis = day
@@ -90,7 +118,10 @@ class TripTracker(
         var real: Long? = null, var realSeen: Long = 0L, var leftEarly: Boolean = false,
     )
 
-    private class Info(var info: TrafficInfo, val firstSeen: Long, var lastSeen: Long)
+    private class Info(var info: TrafficInfo, val firstSeen: Long, var lastSeen: Long) {
+        /** Frühester gemeldeter Beginn: Bei Verlängerungen rückt die API den Beginn nach hinten. */
+        var start: Long = info.start ?: firstSeen
+    }
 
     private val open = LinkedHashMap<Pair<Platform, Long>, Open>()
     /** Alle zuletzt gesehenen Planzeiten je Tafel, um fehlende Fahrten zu erkennen. */
@@ -120,9 +151,18 @@ class TripTracker(
         if (!continuous) missingCheckedTo = now
 
         trafficInfos.forEach { ti ->
-            val id = "${ti.title}|${ti.description}|${ti.start}"
+            val id = "${ti.id}|${ti.reason}|${ti.location}|${ti.title}|${ti.description}"
             val known = infos[id]
-            if (known == null) infos[id] = Info(ti, now, now) else { known.info = ti; known.lastSeen = now }
+            if (known == null) infos[id] = Info(ti, now, now) else {
+                // Fällt die Abfrage mit den Zeiten einmal aus, die schon bekannten behalten
+                val old = known.info
+                known.info = ti.copy(
+                    start = ti.start ?: old.start, end = ti.end ?: old.end,
+                    created = ti.created ?: old.created, updated = ti.updated ?: old.updated,
+                )
+                known.lastSeen = now
+                known.start = minOf(known.start, ti.start ?: known.start)
+            }
         }
 
         for (b in boards) {
@@ -212,17 +252,18 @@ class TripTracker(
     }
 
     /** Störungsmeldungen, die diese Linie nennen und im Zeitraum [from] bis [to] galten. */
-    private fun reasons(platform: Platform, from: Long, to: Long): List<String> {
-        val texts = infos.values.filter { i ->
-            i.info.lines.any { l -> l.equals(platform.line, ignoreCase = true) } &&
-                (i.info.start ?: i.firstSeen) <= to && (i.info.end ?: i.lastSeen) >= from
-        }.map { i ->
-            val ti = i.info
-            val text = ti.reason.ifEmpty { ti.title.trim().replace(Regex("\\s*\\n\\s*"), ", ") }
-            if (ti.location.isEmpty() || text.contains(ti.location)) text else "$text (${ti.location})"
-        }.filter { t -> t.isNotBlank() }.distinct()
-        // Kurz- und Langmeldung zur selben Störung: „Fahrtbehinderung, Falschparker“ neben „Falschparker (Ort)“
-        val located = texts.filter { t -> t.endsWith(")") }.map { t -> t.substringBeforeLast(" (") }
-        return texts.filterNot { t -> !t.endsWith(")") && located.any { l -> t.contains(l) } }
+    private fun reasons(platform: Platform, from: Long, to: Long): List<String> = TrafficInfo.withoutRepeats(
+        infos.values.filter { i ->
+            i.info.concerns(platform.line) && i.start <= to && minOf(i.info.end ?: i.lastSeen, i.lastSeen) >= from
+        }.map { it.info }).map { ti -> ti.reasonText + (ti.created?.let { ", veröffentlicht " + clock(it, from) } ?: "") }.distinct()
+
+    /** Alle beobachteten Störungsmeldungen je Linie in [lines], auch ohne verspätete Fahrt. */
+    fun notices(lines: Set<String>): List<LineNotice> = infos.values.flatMap { i ->
+        val ti = i.info
+        lines.filter { ti.concerns(it) }.map { line ->
+            // Kurztexte haben keinen eigenen Grund und je Anzeige eine andere Kennung
+            LineNotice(if (ti.reason.isEmpty()) "" else ti.id, line, ti.reasonText, ti.description,
+                i.firstSeen, i.lastSeen, ti.created, ti.updated, ti.start, ti.end)
+        }
     }
 }
