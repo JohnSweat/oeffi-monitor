@@ -42,6 +42,26 @@ class TripTrackerTest {
         assertNull(done.single().delayMinutes)
     }
 
+    /** Echter Verlauf: Prognose 86 s vor Plan, danach meldet die API bis zur Planzeit wieder die Planzeit. */
+    @Test fun zuFruehAbgefahren() {
+        val planned = noon + 5 * min
+        val real = planned - 86_000L
+        poll(noon, planned + 3 * min) { t ->
+            when { t <= real + 20_000L -> listOf(dep(planned, real)); t <= planned -> listOf(dep(planned)); else -> emptyList() }
+        }
+        assertEquals(TripStatus.FORECAST, done.single().status)
+        assertEquals(real, done.single().forecast)
+        assertEquals(-1, done.single().delayMinutes)
+    }
+
+    @Test fun verlorenePrognoseGiltNicht() {
+        val planned = noon + 20 * min
+        poll(noon, planned + 3 * min) { t ->
+            when { t <= noon + 5 * min -> listOf(dep(planned, planned - 86_000L)); t <= planned -> listOf(dep(planned)); else -> emptyList() }
+        }
+        assertEquals(TripStatus.PLAN_ONLY, done.single().status)
+    }
+
     @Test fun vorDerAbfahrtVerschwunden() {
         val planned = noon + 20 * min
         poll(noon, noon + 10 * min) { t -> if (t < noon + 5 * min) listOf(dep(planned, planned + 6 * min)) else emptyList() }

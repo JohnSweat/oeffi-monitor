@@ -86,6 +86,8 @@ class TripTracker(
         val planned: Long, val platform: Platform,
         var stop: String, var towards: String, var forecast: Long, var realtime: Boolean,
         var lastSeen: Long, var jam: Boolean, var firstMissing: Long? = null,
+        /** Letzte eigene Prognose und wann sie gemeldet wurde. */
+        var real: Long? = null, var realSeen: Long = 0L, var leftEarly: Boolean = false,
     )
 
     private class Info(var info: TrafficInfo, val firstSeen: Long, var lastSeen: Long)
@@ -127,8 +129,15 @@ class TripTracker(
                 }
                 o.stop = b.stopTitle
                 o.towards = d.towards
-                o.forecast = d.time
-                o.realtime = d.realtime
+                // Fährt ein Bus vor der Planzeit ab, springt die API danach bis zur Planzeit auf die
+                // Planzeit zurück (an echten Daten gesehen, 24.12.2026). Dann zählt die Prognose davor.
+                val real = o.real
+                val leftEarly = !d.realtime && real != null && real < d.planned &&
+                    now >= real - DEPARTED_MS && (o.leftEarly || now - o.realSeen <= MAX_GAP_MS)
+                o.leftEarly = leftEarly
+                if (d.realtime) { o.real = d.time; o.realSeen = now }
+                o.forecast = if (leftEarly) real!! else d.time
+                o.realtime = d.realtime || leftEarly
                 o.lastSeen = now
                 o.jam = o.jam || (b.trafficJam && d === b.departures.first())
                 o.firstMissing = null

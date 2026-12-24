@@ -168,6 +168,8 @@ Was das Protokoll belegt und was nicht:
 
 - Alle Werte sind die letzte Prognose vor der Abfahrt, keine gemessenen Abfahrten.
 - Eine Störung zur selben Zeit muss nicht die Ursache sein. Ohne Meldung steht „kein Grund gemeldet“.
+- Fährt ein Bus vor der Planzeit ab, meldet die Schnittstelle danach bis zur Planzeit wieder die
+  Planzeit. Dann zählt die letzte Prognose davor; in der CSV ist die Abweichung negativ.
 - Kam bis zur Abfahrt keine eigene Prognose, zählt die Fahrt weder als pünktlich noch als verspätet.
 - Fahrten, die im Fahrplan stehen und live fehlen, heißen „ungeklärt“, nicht „ausgefallen“. Live-Daten
   und Fahrplandaten weichen auf manchen Linien durchgehend um 2 Minuten voneinander ab, deshalb
