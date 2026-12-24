@@ -149,6 +149,34 @@ GTFS-Daten der Wiener Linien (`tools/gen_timetable.py`) und legt sie im Release
 `fahrplan` ab. Die Datei enthält alle Haltepunkte, daher verrät der Download
 nicht, welche am Tablet gewählt sind. Die App lädt sie einmal am Tag.
 
+## Verspätungsprotokoll
+
+Die App schreibt aus den laufenden Abfragen mit, welche Fahrt wie viel zu spät gemeldet war und
+welche Störung die Wiener Linien zur selben Zeit für die Linie gemeldet haben. Ohne weitere
+Einrichtung bleibt das nur am Tablet. Mit einem eigenen **privaten** Repo überträgt sie es
+stündlich dorthin, als lesbare Seite je Monat und als CSV mit allen Fahrten. In ein öffentliches
+Repo überträgt die App nichts, weil die Haltestellen auf den Wohnort hinweisen.
+
+1. Auf GitHub ein privates Repo anlegen, z. B. `oeffi-protokoll`.
+2. Einen Schlüssel erzeugen: Settings → Developer settings → Personal access tokens →
+   Fine-grained tokens. „Only select repositories“ mit nur diesem Repo, Berechtigung
+   „Contents: Read and write“.
+3. Am Tablet lange auf die Uhr drücken und unter „Verspätungsprotokoll“ Repo und Schlüssel
+   eintragen, dann „Jetzt übertragen“.
+
+Was das Protokoll belegt und was nicht:
+
+- Alle Werte sind die letzte Prognose vor der Abfahrt, keine gemessenen Abfahrten.
+- Eine Störung zur selben Zeit muss nicht die Ursache sein. Ohne Meldung steht „kein Grund gemeldet“.
+- Kam bis zur Abfahrt keine eigene Prognose, zählt die Fahrt weder als pünktlich noch als verspätet.
+- Fahrten, die im Fahrplan stehen und live fehlen, heißen „ungeklärt“, nicht „ausgefallen“. Live-Daten
+  und Fahrplandaten weichen auf manchen Linien durchgehend um 2 Minuten voneinander ab, deshalb
+  gelten bis zu 5 Minuten Unterschied als dieselbe Fahrt.
+- Im Nachtmodus und ohne WLAN wird nicht aufgezeichnet; die Beobachtungszeiten stehen bei jedem Tag.
+
+Der Schlüssel liegt im privaten Speicher der App. Er gilt nur für dieses eine Repo und lässt sich
+auf GitHub jederzeit löschen.
+
 ## Jetzt losgehen
 
 In den Einstellungen lässt sich je Haltestelle die Gehzeit eintragen („Weg“).
@@ -185,7 +213,7 @@ die App keine Abfahrten ab.
 Das Tablet baut nur ausgehende HTTPS-Verbindungen auf:
 `www.wienerlinien.at` (Abfahrten, alle 20 s), `api.open-meteo.com` (Wetter,
 alle 15 min), `api.github.com` und GitHub-Downloads (Updates stündlich,
-Fahrplan täglich).
+Fahrplan täglich, Verspätungsprotokoll stündlich, falls eingerichtet).
 
 ## Technik
 

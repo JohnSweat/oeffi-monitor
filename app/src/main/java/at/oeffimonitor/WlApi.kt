@@ -29,7 +29,16 @@ data class LineBoard(
     val departures: List<Departure>,
 )
 
-data class TrafficInfo(val title: String, val description: String, val lines: List<String>)
+data class TrafficInfo(
+    val title: String,
+    val description: String,
+    val lines: List<String>,
+    /** Gemeldeter Grund, z. B. „Falschparker“ (leer, wenn keiner gemeldet ist). */
+    val reason: String = "",
+    val location: String = "",
+    val start: Long? = null,
+    val end: Long? = null,
+)
 
 data class MonitorResult(
     val boards: List<LineBoard>,
@@ -139,7 +148,17 @@ object WlApi {
             val relevant = related.any { it.uppercase() in shownLines } || relatedStops.any { it in rbls } ||
                 (related.isEmpty() && relatedStops.isEmpty())
             if (!relevant) continue
-            infos += TrafficInfo(ti.optString("title"), ti.optString("description").trim(), related)
+            val time = ti.optJSONObject("time")
+            infos += TrafficInfo(
+                title = ti.optString("title"),
+                description = ti.optString("description").trim(),
+                lines = related,
+                // Ohne Angabe schickt die API „undefined“
+                reason = ti.optString("reasonName").trim().takeUnless { it == "undefined" }.orEmpty(),
+                location = ti.optString("location").trim(),
+                start = parseTime(time?.optString("start")),
+                end = parseTime(time?.optString("end")),
+            )
         }
         return MonitorResult(boards, infos.distinctBy { it.title + it.description }, offset, now)
     }

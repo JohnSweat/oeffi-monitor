@@ -63,3 +63,8 @@ android {
 }
 
 // Bewusst keine AndroidX-Abhängigkeiten: nur Android-Framework + Kotlin-Stdlib.
+// Nur für die Tests am PC, nicht in der App:
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}

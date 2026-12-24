@@ -360,6 +360,7 @@ class MainActivity : Activity() {
             if (!outdated) {
                 result = r
                 lastError = null
+                DelayLog.record(this, r)
             }
         } catch (e: Exception) {
             outdated = generation != configGeneration
@@ -422,8 +423,10 @@ class MainActivity : Activity() {
         val pending = Updater.pendingTag(this)?.let { "      Update $it bereit (Einstellungen)" } ?: ""
         val planProblem = Timetable.problem(now)
         val plan = planProblem?.let { "      $it" } ?: ""
-        ui.showFooter("Daten: Wiener Linien$weatherCredit (CC BY 4.0), $stand$err$plan$pending",
-            warn = lastError != null || planProblem != null)
+        val logProblem = DelayLog.problem(this)
+        val log = if (logProblem != null) "      Protokoll nicht übertragen (Einstellungen)" else ""
+        ui.showFooter("Daten: Wiener Linien$weatherCredit (CC BY 4.0), $stand$err$plan$log$pending",
+            warn = lastError != null || planProblem != null || logProblem != null)
 
         // Störungsmeldungen
         ui.showInfos(r?.trafficInfos.orEmpty())
@@ -728,6 +731,47 @@ class MainActivity : Activity() {
         }
         box.addView(weatherBox)
 
+        box.addView(label("Verspätungsprotokoll auf GitHub (privates Repo)"))
+        val logRepo = EditText(this).apply {
+            hint = "Name/Repo"
+            setText(DelayLog.repo(this@MainActivity))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setSingleLine()
+        }
+        box.addView(logRepo)
+        // Den gespeicherten Schlüssel nie wieder anzeigen, nur ersetzen
+        val logToken = EditText(this).apply {
+            hint = if (DelayLog.hasToken(this@MainActivity)) "Schlüssel gespeichert, hier nur zum Ersetzen einfügen" else "Schlüssel (github_pat_…) einfügen"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine()
+        }
+        box.addView(logToken)
+        val logStatus = TextView(this).apply {
+            text = DelayLog.status(this@MainActivity)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        val logRemove = CheckBox(this).apply {
+            text = "Schlüssel vom Tablet löschen (nur noch hier speichern)"
+            visibility = if (DelayLog.hasToken(this@MainActivity)) View.VISIBLE else View.GONE
+        }
+        box.addView(Button(this).apply {
+            text = "Jetzt übertragen"
+            setOnClickListener {
+                val button = this
+                DelayLog.configure(this@MainActivity, logRepo.text.toString(), logToken.text.toString().ifBlank { null })
+                if (!DelayLog.hasToken(this@MainActivity)) { logStatus.text = DelayLog.status(this@MainActivity); return@setOnClickListener }
+                logRemove.visibility = View.VISIBLE
+                button.isEnabled = false
+                logStatus.text = "Übertragung läuft …"
+                val started = DelayLog.upload(this@MainActivity, System.currentTimeMillis() + (result?.clockOffset ?: 0L)) {
+                    handler.post { button.isEnabled = true; logStatus.text = DelayLog.status(this@MainActivity) }
+                }
+                if (!started) { button.isEnabled = true; logStatus.text = "Es läuft gerade eine Übertragung, bitte gleich nochmal versuchen." }
+            }
+        })
+        box.addView(logStatus)
+        box.addView(logRemove)
+
         val owner = isDeviceOwner
         val pin = CheckBox(this).apply {
             text = "Bildschirm anheften (Kiosk ohne Device Owner)"
@@ -848,6 +892,10 @@ class MainActivity : Activity() {
                 settings.darkWhenNoDepartures = noDeps.isChecked
                 settings.weatherEnabled = weatherBox.isChecked
                 settings.walkMinutes = walkWork.filterKeys { it in work.keys }
+                val newToken = if (logRemove.isChecked) "" else logToken.text.toString().ifBlank { null }
+                if (newToken != null || logRepo.text.toString().trim() != DelayLog.repo(this)) {
+                    DelayLog.configure(this, logRepo.text.toString(), newToken)
+                }
                 wakeUntil = 0L
                 nextWeatherAt = 0L
                 nextPlanAt = 0L
