@@ -1,0 +1,121 @@
+package at.oeffimonitor
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class TripUploadTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    private val min = 60_000L
+    // 2026-12-15 12:00 Uhr Wien
+    private val noon = 1_797_332_400_000L
+
+    private fun trip(planned: Long, delay: Long = 4 * min, reasons: List<String> = emptyList()) = TripRecord(
+        planned, "99A", 1, "Teststraße", "Endstation; \"Nord\"", TripStatus.FORECAST, planned + delay, planned + delay, false, reasons,
+    )
+
+    /** Ahmt die benutzten GitHub-Aufrufe nach. */
+    private class FakeGitHub(var private: Boolean = true, var empty: Boolean = false) {
+        val files = HashMap<String, String>()
+        var head = "c0"
+        var commits = 0
+        var conflicts = 0
+        private var pending = JSONArray()
+
+        fun call(method: String, path: String, accept: String, body: String?): HttpReply {
+            val p = path.removePrefix("/repos/a/b")
+            fun ok(o: JSONObject) = HttpReply(200, o.toString())
+            return when {
+                p == "" -> ok(JSONObject().put("private", private).put("default_branch", "main"))
+                p == "/git/ref/heads/main" -> if (empty) HttpReply(409, "{}") else ok(JSONObject().put("object", JSONObject().put("sha", head)))
+                method == "PUT" -> { empty = false; ok(JSONObject().put("commit", JSONObject().put("sha", head))) }
+                p == "/git/commits/$head" -> ok(JSONObject().put("tree", JSONObject().put("sha", "t0")))
+                p == "/git/trees/t0" -> ok(JSONObject().put("tree", JSONArray(files.keys.filter { '/' !in it }.map { JSONObject().put("path", it) })))
+                p.startsWith("/contents/") -> files[p.removePrefix("/contents/").substringBefore('?')]?.let { HttpReply(200, it) } ?: HttpReply(404, "")
+                p == "/git/trees" -> { pending = JSONObject(body!!).getJSONArray("tree"); ok(JSONObject().put("sha", "t1")) }
+                p == "/git/commits" -> ok(JSONObject().put("sha", "c${commits + 1}"))
+                method == "PATCH" -> if (conflicts-- > 0) HttpReply(422, "{}") else {
+                    for (i in 0 until pending.length()) pending.getJSONObject(i).let { files[it.getString("path")] = it.getString("content") }
+                    commits++; head = "c$commits"
+                    ok(JSONObject())
+                }
+                else -> throw AssertionError("$method $path")
+            }
+        }
+    }
+
+    private fun upload(gh: FakeGitHub, store: TripStore) = TripUpload("a/b", gh::call) { "x" }.upload(store, noon)
+
+    @Test fun csvHinUndZurueck() {
+        val t = trip(noon, reasons = listOf("Falschparker (Ort; mit \"Zeichen\")", "Bauarbeiten"))
+        assertEquals(listOf(t), TripCsv.parseTrips(TripCsv.trips(MonthData(listOf(t), emptyList()))))
+    }
+
+    @Test fun halbeZeileNachStromausfallWirdUebersprungen() {
+        val text = TripCsv.trips(MonthData(listOf(trip(noon)), emptyList())) + "2026-12-15T12:3"
+        assertEquals(1, TripCsv.parseTrips(text).size)
+    }
+
+    @Test fun ueberMitternachtWirdGeteilt() {
+        val store = TripStore(tmp.root)
+        store.addCoverage(Coverage(noon, noon + 11 * 60 * min))
+        store.addCoverage(Coverage(noon, noon + 13 * 60 * min))
+        val midnight = noon + 12 * 60 * min
+        assertEquals(listOf(Coverage(noon, midnight), Coverage(midnight, midnight + 60 * min)), store.read("2026-12").coverage)
+    }
+
+    @Test fun uebertraegtUndBehaeltAelteresNachZuruecksetzen() {
+        val gh = FakeGitHub(empty = true)
+        val first = TripStore(tmp.newFolder())
+        first.add(trip(noon))
+        assertEquals(1, upload(gh, first))
+        assertTrue(first.dirtyMonths().isEmpty())
+        assertEquals("nichts Neues, kein Commit", 0, upload(gh, first))
+        assertEquals(1, gh.commits)
+
+        val afterReset = TripStore(tmp.newFolder())
+        afterReset.add(trip(noon + 30 * min))
+        upload(gh, afterReset)
+        assertEquals(2, TripCsv.parseTrips(gh.files["daten/fahrten-2026-12.csv"]!!).size)
+        assertEquals(2, afterReset.read("2026-12").trips.size)
+        assertTrue(gh.files["README.md"]!!.contains("[Dezember 2026](2026-12.md)"))
+    }
+
+    @Test fun oeffentlichesRepoWirdAbgelehnt() {
+        val gh = FakeGitHub(private = false)
+        val store = TripStore(tmp.root).apply { add(trip(noon)) }
+        try { upload(gh, store); fail() } catch (e: UploadException) { assertTrue(e.message!!.contains("öffentlich")) }
+        assertEquals(0, gh.commits)
+        assertEquals(listOf("2026-12"), store.dirtyMonths())
+    }
+
+    @Test fun gleichzeitigeAenderungWirdWiederholt() {
+        val gh = FakeGitHub().apply { conflicts = 1 }
+        assertEquals(1, upload(gh, TripStore(tmp.root).apply { add(trip(noon)) }))
+        assertEquals(1, gh.commits)
+    }
+
+    @Test fun seiteNenntNurBelegtes() {
+        val data = MonthData(
+            listOf(
+                trip(noon), trip(noon + 10 * min, delay = 2 * min + 59_000L), trip(noon + 20 * min, reasons = listOf("Falschparker (Ort)")),
+                trip(noon + 30 * min).copy(status = TripStatus.PLAN_ONLY),
+                trip(noon + 40 * min).copy(status = TripStatus.NOT_LIVE, forecast = null, lastSeen = null),
+            ),
+            listOf(Coverage(noon - 60 * min, noon + 60 * min)),
+        )
+        val page = TripReport.month("2026-12", data, noon + 60 * min)
+        assertTrue(page.contains("| 12:00 | 12:04 | **4 min** | 99A | Teststraße | Endstation; \"Nord\" | kein Grund gemeldet |"))
+        assertTrue(page.contains("| Falschparker (Ort) |"))
+        assertFalse("2:59 min sind keine 3 min", page.contains("| 12:10 |"))
+        assertTrue(page.contains("Beobachtet: 11:00–13:00. Fahrten mit Prognose: 3, nur mit Planzeit: 1."))
+        assertTrue(page.contains("- 12:40, Linie 99A, Teststraße Richtung Endstation; \"Nord\": steht im Fahrplan, kam in den Live-Daten nicht vor."))
+    }
+}
