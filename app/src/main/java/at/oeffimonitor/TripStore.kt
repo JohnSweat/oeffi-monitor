@@ -173,6 +173,9 @@ class TripStore(private val dir: File) {
                 TripCsv.parseNotices(text(noticesFile(month)))))
     }
 
+    /** Ob Fahrten dieses Monats am Gerät liegen. */
+    @Synchronized fun has(month: String): Boolean = tripsFile(month).exists()
+
     @Synchronized fun dirtyMonths(): List<String> =
         dir.list().orEmpty().filter { it.startsWith("offen-") }.map { it.removePrefix("offen-") }.sorted()
 

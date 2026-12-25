@@ -104,6 +104,7 @@ object TripReport {
         append("# Verspätungsprotokoll\n\n")
         append("Der Öffi Monitor schreibt hier mit, wie pünktlich die Busse an den gewählten Haltestellen laut ")
         append("Wiener Linien sind. Diese Seiten entstehen automatisch, eigene Änderungen werden überschrieben.\n\n")
+        append("**[Statistik: Wann ist welcher Bus zu spät?](statistik.md)**\n\n")
         append("## Monate\n\n")
         months.sortedDescending().forEach { append("- [${monthName(it)}]($it.md) (alle Fahrten: [CSV](daten/fahrten-$it.csv))\n") }
         append("""
@@ -123,13 +124,10 @@ object TripReport {
   fuhr, ist unbekannt.
 - **Ungeklärt:** Die Fahrt steht im Fahrplan, fehlte aber in den Live-Daten, oder sie verschwand dort vor der
   Abfahrt. Das kann ein Ausfall sein, aber auch eine Abweichung in den Daten.
+- **Typisch** (Statistik): der Median, also die mittlere Abweichung, wenn man alle Fahrten der Größe nach ordnet.
+- **Regelmäßig** (Statistik): mindestens ${TripStats.MIN_TRIPS} beobachtete Fahrten, davon mehr als die Hälfte betroffen. Als zu spät
+  zählen ab $LATE_MINUTES Minuten, als zu früh ab ${TripStats.EARLY_MINUTES} Minute. Gesetzliche Feiertage zählen nicht zum Wochentag.
 - **Beobachtet:** Außerhalb dieser Zeiten kamen keine Daten an, zum Beispiel ohne Strom oder WLAN.
-
-## Für eine Beschwerde
-
-Datum, Planzeit, Linie, Haltestelle und Richtung stehen in der Tabelle. Schreib dazu, dass die Verspätung aus den
-Echtzeitdaten der Wiener Linien stammt, und ergänze, was du selbst gesehen hast. Kontakt und Zuständigkeiten:
-[Fahrgastrechte der Wiener Linien](https://www.wienerlinien.at/fahrgastrechte).
 
 Datenquelle: Wiener Linien, Echtzeitdaten und Fahrplandaten, Lizenz CC BY 4.0.
 """.trimStart('\n').let { "\n$it" })
