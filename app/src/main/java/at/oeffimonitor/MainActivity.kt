@@ -1136,9 +1136,14 @@ class MainActivity : Activity() {
             }
         }
         dialog = builder.create()
+        // Ein Tipper neben das Fenster (oder beim Schließen der Tastatur) würde alle Eingaben verwerfen
+        dialog.setCanceledOnTouchOutside(false)
         dialog.setOnDismissListener {
             updaterPrefs.unregisterOnSharedPreferenceChangeListener(statusListener)
             hideSystemUi()
+            // Sonst bleibt die Tastatur über den Tafeln stehen
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .hideSoftInputFromWindow(window.decorView.windowToken, 0)
         }
         dialog.show()
     }
