@@ -101,19 +101,18 @@ class TripUpload(
         fun file(path: String, content: String) {
             files.put(JSONObject().put("path", path).put("mode", "100644").put("type", "blob").put("content", content))
         }
-        val merged = months.associateWith { m ->
-            MonthData(
-                TripCsv.parseTrips(remote("daten/fahrten-$m.csv", head)),
-                TripCsv.parseCoverage(remote("daten/beobachtung-$m.csv", head)),
-                TripCsv.parseNotices(remote("daten/stoerungen-$m.csv", head)),
-            ).merge(store.read(m))
-        }
+        val merged = months.associateWith { m -> remoteMonth(m, head).merge(store.read(m)) }
         merged.forEach { (m, data) ->
             file("daten/fahrten-$m.csv", TripCsv.trips(data))
             file("daten/beobachtung-$m.csv", TripCsv.coverage(data))
             file("daten/stoerungen-$m.csv", TripCsv.notices(data))
             file("$m.md", TripReport.month(m, data, now))
         }
+        // Die Statistik reicht über den Monat hinaus. Was am Tablet fehlt (nach einem Zurücksetzen), kommt aus dem Repo.
+        val stats = TripStats.months(now).filter { it in months || it in pages }
+            .map { m -> merged[m] ?: if (store.has(m)) store.read(m) else remoteMonth(m, head) }
+            .fold(MonthData(emptyList(), emptyList())) { a, b -> a.merge(b) }
+        file("statistik.md", TripStats.page(stats, now))
         file("README.md", TripReport.readme((pages + months).distinct()))
 
         val tree = json("POST", "/git/trees", "Dateien schreiben", JSONObject().put("base_tree", baseTree).put("tree", files)).getString("sha")
@@ -126,6 +125,12 @@ class TripUpload(
         if (r.code !in 200..299) fail("Branch aktualisieren", r)
         return merged
     }
+
+    private fun remoteMonth(m: String, ref: String) = MonthData(
+        TripCsv.parseTrips(remote("daten/fahrten-$m.csv", ref)),
+        TripCsv.parseCoverage(remote("daten/beobachtung-$m.csv", ref)),
+        TripCsv.parseNotices(remote("daten/stoerungen-$m.csv", ref)),
+    )
 
     private fun head(branch: String, now: Long): String {
         val r = http("GET", "/repos/$repo/git/ref/heads/$branch", JSON, null)

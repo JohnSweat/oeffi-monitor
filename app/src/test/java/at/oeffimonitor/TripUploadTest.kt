@@ -88,6 +88,18 @@ class TripUploadTest {
         assertTrue(gh.files["README.md"]!!.contains("[Dezember 2026](2026-12.md)"))
     }
 
+    @Test fun statistikNimmtAuchDenVormonat() {
+        val gh = FakeGitHub()
+        val month = 30L * 24 * 60 * min
+        val old = TripStore(tmp.newFolder())
+        old.add(trip(noon - month))
+        upload(gh, old)
+        // Zurückgesetztes Tablet: Der Vormonat liegt nur noch im Repo
+        upload(gh, TripStore(tmp.newFolder()).apply { add(trip(noon)) })
+        assertTrue(gh.files["statistik.md"]!!, gh.files["statistik.md"]!!.contains("Fahrten mit Prognose: 2, vom 15.11.2026 bis 15.12.2026"))
+        assertTrue(gh.files["README.md"]!!.contains("(statistik.md)"))
+    }
+
     @Test fun oeffentlichesRepoWirdAbgelehnt() {
         val gh = FakeGitHub(private = false)
         val store = TripStore(tmp.root).apply { add(trip(noon)) }

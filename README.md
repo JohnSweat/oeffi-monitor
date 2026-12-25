@@ -167,6 +167,10 @@ Repo überträgt die App nichts, weil die Haltestellen auf den Wohnort hinweisen
 3. Am Tablet lange auf die Uhr drücken und unter „Verspätungsprotokoll“ Repo und Schlüssel
    eintragen, dann „Jetzt übertragen“.
 
+Dazu kommt eine Seite `statistik.md` über die letzten 12 Wochen: je Linie, Wochentag und Planzeit die
+typische Abweichung, wie viele Fahrten zu spät oder zu früh waren und welche Störungen gemeldet waren.
+„Regelmäßig“ heißt eine Abweichung erst ab 4 Fahrten, wenn mehr als die Hälfte betroffen ist.
+
 Was das Protokoll belegt und was nicht:
 
 - Alle Werte sind die letzte Prognose vor der Abfahrt, keine gemessenen Abfahrten.
