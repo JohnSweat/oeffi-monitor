@@ -25,7 +25,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.text.SimpleDateFormat
-import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -615,8 +614,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         // Mit Gehzeit: nur Abfahrten, die man zu Fuß noch erreicht
         val upcoming = b.departures.filter { minutesUntil(it, now) >= maxOf(0, walk) }.take(maxDeps)
         val plan = planFor(b.rbl, b.line)?.takeIf { it.isNotEmpty() }
-        val base = midnight(now)
-        val nowMin = Math.floorDiv(now - base, 60_000L).toInt()
+        val nowMin = Timetable.minuteOfDay(now)
         val first = upcoming.firstOrNull()
         // Ohne angekündigte Fahrt die nächste erreichbare laut Fahrplan
         val planNext = if (first == null && plan != null) plan.firstOrNull { it >= nowMin + walk } else null
@@ -626,7 +624,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         val leave = when {
             walk <= 0 -> null
             first != null -> leaveAt(first.time, walk)
-            planNext != null -> leaveAt(base + planNext * 60_000L, walk)
+            planNext != null -> leaveAt(TripTracker.timeAt(now, planNext), walk)
             else -> null
         }
         if (leave != null) {
@@ -669,7 +667,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         // Rechts: Busplan mit den folgenden Abfahrten in Echtzeit darüber, ohne Fahrplan nur diese
         val later: View = if (plan != null) {
             val highlight: Int? = if (first != null) {
-                val planned = Math.floorDiv(first.planned - base, 60_000L).toInt()
+                val planned = Timetable.minuteOn(now, first.planned)
                 // die Planzeit im Fahrplan suchen (±2 min Toleranz für Rundung)
                 plan.minByOrNull { kotlin.math.abs(it - planned) }?.takeIf { kotlin.math.abs(it - planned) <= 2 } ?: planned
             } else planNext
@@ -794,12 +792,6 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         val at = timeFmt.format(Date(leaveAt(d.time, walk)))
         return pill("los $at", armed(b, d), size, scale) { onTripTap(b, d) }
     }
-
-    /** Mitternacht (Wien) des Tages von [now]. */
-    private fun midnight(now: Long): Long = Calendar.getInstance(vienna).apply {
-        timeInMillis = now
-        set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
-    }.timeInMillis
 
     /**
      * Busplan wie am Haltestellenaushang: je Zeile eine Stunde mit ihren Minuten, ab der

@@ -88,6 +88,21 @@ Dafür muss das Repo **öffentlich** sein, sonst kann das Tablet die Releases
 nicht ohne Zugangsdaten lesen. Von Hand geht ein Update weiterhin mit
 `adb install -r oeffi-monitor.apk`.
 
+## Wartung ohne USB-Kabel
+
+- **Updates** kommen mit Kiosk-Rechten (Device Owner) von selbst, auch wenn der Kiosk pausiert ist.
+  Jede Änderung wird vorher geprüft (Workflow „Prüfen“): Tests, Probe-Build und ein Start auf Android 7
+  im Emulator. Ein Release mit falschem Schlüssel wird nicht veröffentlicht.
+- **Läuft das Tablet?** Mit eingerichtetem Verspätungsprotokoll schreibt es stündlich die Seite
+  `tablet.md` in das private Repo: Version, letztes Update, letzte Abfahrten, Akku, Abstürze, Ablauf
+  des Schlüssels. Ist der Stand älter als 2 Stunden, ist das Tablet aus, ohne WLAN oder die App läuft nicht.
+- **Wächter:** Alle 10 Minuten prüft Android, ob die App läuft. Nach einem Absturz oder wenn jemand sie
+  mit der Home-Taste verlassen hat, holt er sie nach 5 bis 15 Minuten zurück.
+- **Schlüssel:** Ein neuer Schlüssel für das Protokoll lässt sich nur am Tablet eintragen. Zwei Wochen vor
+  dem Ablauf steht das in der Fußzeile. Auf GitHub kann man beim Erzeugen auch „No expiration“ wählen.
+
+Ein USB-Kabel braucht es damit nur noch für die Ersteinrichtung und falls die App gar nicht mehr startet.
+
 ## Kiosk-Modus
 
 Mit Device Owner (Schritt `dpm set-device-owner`) macht die App selbst:
@@ -126,6 +141,8 @@ Tabellenziffern, damit Uhr und Minuten nicht springen.
   eigene Prognose „15:35 laut Plan“. Zu früh steht als „15:35 −1 15:34“ da. Für
   spätere Fahrten schicken die Wiener Linien oft nur die Planzeit; eine Prognose
   kommt erst, wenn der Bus näher ist.
+- Fährt ein Bus vor seiner Planzeit ab, melden die Wiener Linien danach bis zur Planzeit wieder die
+  Planzeit. Die Tafel blendet ihn dann aus und zeigt den nächsten.
 - Meldet eine Linie eine Störung, steht der offizielle Grund mit Veröffentlichungszeit auf ihrer Tafel
   („Linie 13A, gemeldet 19:55: Falschparker (…)“). Er gilt für die Linie, nicht für einen bestimmten Bus.
 - Störungen der angezeigten Linien erscheinen als ockerfarbene Leiste unten,
@@ -137,7 +154,7 @@ Tabellenziffern, damit Uhr und Minuten nicht springen.
 - Ist wenig Platz (viele Tafeln, Störung), wird die große Zahl kleiner statt
   abgeschnitten; Busplanzeilen, die nicht ganz passen, fallen weg.
 - Stürzt die App mehrmals hintereinander ab, zeigt sie die Fehlermeldung und
-  sucht sofort und alle 5 Minuten nach einer reparierten Version.
+  sucht sofort und alle 4 Minuten nach einer reparierten Version.
 
 ## Busplan
 

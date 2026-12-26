@@ -55,7 +55,7 @@ object DelayLog {
         val last = prefs(c).getLong("uploadedAt", 0L)
         val time = SimpleDateFormat("dd.MM., HH:mm", Locale("de", "AT")).apply { timeZone = TimeZone.getTimeZone("Europe/Vienna") }
         val sent = if (last == 0L) "Noch nichts übertragen." else "Zuletzt übertragen am ${time.format(last)}."
-        return sent + (problem(c)?.let { "\nFehler: $it" } ?: "")
+        return sent + (problem(c)?.let { "\nFehler: $it" } ?: "") + (expiryWarning(c, System.currentTimeMillis())?.let { "\n$it" } ?: "")
     }
 
     /** Läuft im Abfrage-Thread, nach jeder erfolgreichen Abfrage. */
@@ -83,11 +83,19 @@ object DelayLog {
                 s.addNotices(tracker.notices(lines))
                 coverageSaved = cov
             }
-            if (hasToken(c) && SystemClock.elapsedRealtime() >= nextUpload) upload(c, now)
         } catch (e: Exception) {
             prefs(c).edit().putString("error", "Aufzeichnen fehlgeschlagen: ${e.javaClass.simpleName}").apply()
         }
     }
+
+    /** Stündlich, auch ohne Live-Daten: Gerade dann ist der Zustand des Tablets interessant. */
+    fun uploadIfDue(c: Context, now: Long) {
+        if (SystemClock.elapsedRealtime() >= nextUpload && hasToken(c)) upload(c, now)
+    }
+
+    /** Hinweis zwei Wochen, bevor der Schlüssel abläuft, sonst null. */
+    fun expiryWarning(c: Context, now: Long): String? =
+        if (hasToken(c)) TripUpload.expiryWarning(prefs(c).getLong("tokenExpires", 0L), now) else null
 
     /** Überträgt im Hintergrund; [onDone] läuft danach im Hintergrund-Thread. */
     fun upload(context: Context, now: Long, onDone: (() -> Unit)? = null): Boolean {
@@ -99,8 +107,9 @@ object DelayLog {
                 val repo = repo(c)
                 if (!TripUpload.REPO_NAME.matches(repo)) throw UploadException("Repo bitte als „Name/Repo“ eintragen")
                 val token = prefs(c).getString("token", null).orEmpty()
-                TripUpload(repo, TripUpload.connection(token)).upload(store(c), now)
-                prefs(c).edit().putLong("uploadedAt", now).remove("error").apply()
+                val up = TripUpload(repo, TripUpload.connection(token))
+                up.upload(store(c), now) { TabletStatus.collect(c, up.tokenExpires).page(now) }
+                prefs(c).edit().putLong("uploadedAt", now).putLong("tokenExpires", up.tokenExpires).remove("error").apply()
             } catch (e: Exception) {
                 // Nur eigene Texte zeigen: Meldungen der Netzwerkschicht könnten Kopfzeilen samt Schlüssel enthalten
                 val text = if (e is UploadException) e.message else "keine Verbindung zu GitHub (${e.javaClass.simpleName})"

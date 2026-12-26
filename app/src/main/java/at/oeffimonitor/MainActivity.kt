@@ -46,6 +46,12 @@ class MainActivity : Activity() {
         private const val UPDATE_FIRST_DELAY_MS = 2 * 60_000L
         /** Ab diesem Alter gelten die Daten als veraltet und werden nicht mehr als Abfahrten gezeigt. */
         private const val STALE_MS = 3 * 60_000L
+        /**
+         * Abstürze in diesem Abstand gelten als Serie. Länger als der Takt des Wächters, der die App bei
+         * pausiertem Kiosk neu startet. Eine Minute stabiler Betrieb setzt den Zähler zurück.
+         */
+        private const val CRASH_WINDOW_MS = 30 * 60_000L
+        private var crashRecorderInstalled = false
         /** Start ohne Zutun (Neustart, Update): Bildschirm bleibt dunkel. */
         const val EXTRA_STANDBY = "standby"
         /** So kurz nach dem Hochfahren gilt der Start als Startbildschirm nicht als Tastendruck. */
@@ -117,11 +123,18 @@ class MainActivity : Activity() {
 
     private fun installCrashRecorder() {
         val prefs = getSharedPreferences("crash", Context.MODE_PRIVATE)
+        // Mehrfach kurz hintereinander abgestürzt: Absicherung, damit ein fehlerhaftes Update
+        // das Tablet nicht dauerhaft lahmlegt. Das Selbst-Update läuft dann sofort und alle 4 Minuten.
+        safeMode = prefs.getInt("count", 0) >= 2 &&
+            System.currentTimeMillis() - prefs.getLong("at", 0L) < CRASH_WINDOW_MS
+        // Nur einmal je Prozess, sonst zählt ein Absturz nach einem Neuaufbau der Anzeige doppelt
+        if (crashRecorderInstalled) return
+        crashRecorderInstalled = true
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, e ->
             try {
                 val now = System.currentTimeMillis()
-                val recent = now - prefs.getLong("at", 0L) < 5 * 60_000L
+                val recent = now - prefs.getLong("at", 0L) < CRASH_WINDOW_MS
                 prefs.edit()
                     .putLong("at", now)
                     .putInt("count", if (recent) prefs.getInt("count", 0) + 1 else 1)
@@ -130,10 +143,6 @@ class MainActivity : Activity() {
             } catch (_: Throwable) {}
             previous?.uncaughtException(thread, e)
         }
-        // Mehrfach kurz hintereinander abgestürzt: Absicherung, damit ein fehlerhaftes Update
-        // das Tablet nicht dauerhaft lahmlegt. Das Selbst-Update läuft dann sofort und alle 5 Minuten.
-        safeMode = prefs.getInt("count", 0) >= 2 &&
-            System.currentTimeMillis() - prefs.getLong("at", 0L) < 30 * 60_000L
     }
 
     private fun startSafeMode() {
@@ -151,7 +160,10 @@ class MainActivity : Activity() {
                 view.text = "Die Anzeige ist mehrfach abgestürzt.\nEs wird nach einer reparierten Version gesucht …\n\n" +
                     "Fehler: $msg\n\nUpdate: ${Updater.status(this@MainActivity)}"
                 checkForUpdate(interactive = false)
-                handler.postDelayed(this, 5 * 60_000L)
+                // Hier läuft kein Sekundentakt: Lebenszeichen und Zustand trotzdem melden
+                Watchdog.tick()
+                DelayLog.uploadIfDue(this@MainActivity, System.currentTimeMillis())
+                handler.postDelayed(this, 4 * 60_000L)
             }
         }
         handler.post(loop)
@@ -162,6 +174,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         installCrashRecorder()
+        Watchdog.schedule(this)
         settings = Settings(this)
         window.addFlags(
             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
@@ -314,6 +327,8 @@ class MainActivity : Activity() {
 
     private fun onTick() {
         val now = System.currentTimeMillis() + (result?.clockOffset ?: 0L)
+        Watchdog.tick()
+        DelayLog.uploadIfDue(this, now)
         ui.showClock(now)
 
         checkReminder(now)
@@ -410,6 +425,9 @@ class MainActivity : Activity() {
         ui.showWeather(w)
     }
 
+    /** Nur im Abfrage-Thread benutzt. Das Protokoll bekommt die ungefilterten Daten. */
+    private val earlyDepartures = EarlyDepartures()
+
     /** Störungsmeldungen mit Zeiten, nur im Abfrage-Thread benutzt. */
     private var infoLines: Set<String> = emptySet()
     private var infoGeneration = -1
@@ -443,13 +461,19 @@ class MainActivity : Activity() {
             val r = withTrafficInfos(monitor, selection, generation)
             outdated = generation != configGeneration
             if (!outdated) {
-                result = r
+                result = r.copy(boards = earlyDepartures.apply(r.boards, r.fetchedAt + r.clockOffset))
                 lastError = null
+                TabletStatus.lastLive = r.fetchedAt + r.clockOffset
+                TabletStatus.clockOffset = r.clockOffset
+                TabletStatus.liveError = null
                 DelayLog.record(this, r, selection, infoLines)
             }
         } catch (e: Exception) {
             outdated = generation != configGeneration
-            if (!outdated) lastError = (e.javaClass.simpleName + ": " + (e.message ?: "")).take(140)
+            if (!outdated) {
+                lastError = (e.javaClass.simpleName + ": " + (e.message ?: "")).take(140)
+                TabletStatus.liveError = lastError
+            }
         } finally {
             loading = false
             handler.post {
@@ -511,9 +535,14 @@ class MainActivity : Activity() {
         val planProblem = Timetable.problem(now)
         val plan = planProblem?.let { "      $it" } ?: ""
         val logProblem = DelayLog.problem(this)
-        val log = if (logProblem != null) "      Protokoll nicht übertragen (Einstellungen)" else ""
+        val expiry = DelayLog.expiryWarning(this, now)
+        val log = when {
+            logProblem != null -> "      Protokoll nicht übertragen (Einstellungen)"
+            expiry != null -> "      $expiry (Einstellungen)"
+            else -> ""
+        }
         ui.showFooter("Daten: Wiener Linien$weatherCredit (CC BY 4.0), $stand$err$plan$log$pending",
-            warn = lastError != null || planProblem != null || logProblem != null)
+            warn = lastError != null || planProblem != null || logProblem != null || expiry != null)
 
         // Störungsmeldungen
         ui.showInfos(r?.trafficInfos.orEmpty())
@@ -787,6 +816,9 @@ class MainActivity : Activity() {
             val admin = AdminReceiver.component(this)
             try {
                 dpm.setGlobalSetting(admin, android.provider.Settings.Global.STAY_ON_WHILE_PLUGGED_IN, "7")
+                // WLAN auch bei ausgeschaltetem Display halten, Uhr aus dem Netz stellen
+                dpm.setGlobalSetting(admin, android.provider.Settings.Global.WIFI_SLEEP_POLICY, "2")
+                dpm.setGlobalSetting(admin, android.provider.Settings.Global.AUTO_TIME, "1")
             } catch (_: Exception) {}
             if (settings.kioskPaused) {
                 // Pausiert: nicht auf der Lock-Task-Liste, sonst startet Android die App nach

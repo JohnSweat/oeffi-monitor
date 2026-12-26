@@ -33,12 +33,10 @@ object WeatherApi {
         conn.connectTimeout = 10_000
         conn.readTimeout = 15_000
         conn.setRequestProperty("User-Agent", "OeffiMonitor/1.0 (Android)")
-        val body = try {
+        val body = Http.use(conn, 30_000L) {
             val code = conn.responseCode
             if (code != 200) throw RuntimeException("Wetter HTTP $code")
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } finally {
-            conn.disconnect()
         }
         return parse(body)
     }

@@ -94,7 +94,7 @@ object Timetable {
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", "OeffiMonitor/1.0 (Android)")
         }
-        try {
+        Http.use(conn, 5 * 60_000L) {
             if (conn.responseCode != 200) throw RuntimeException("HTTP ${conn.responseCode}")
             val tmp = File(target.parentFile, "$FILE.tmp")
             conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
@@ -104,8 +104,6 @@ object Timetable {
                 while (r.readLine() != null) { /* bis zum Ende lesen = Prüfsumme prüfen */ }
             }
             if (!tmp.renameTo(target)) throw RuntimeException("Speichern fehlgeschlagen")
-        } finally {
-            conn.disconnect()
         }
     }
 
@@ -166,6 +164,15 @@ object Timetable {
 
     /** Ändert sich, wenn neue Fahrplandaten gelesen wurden (für das Neuzeichnen). */
     fun version(): Long = loadedFileTime xor loadedFor.hashCode().toLong()
+
+    /**
+     * Uhrzeit von [t] als Minuten ab Mitternacht (Wien) des Tages von [day], am Folgetag ab 1440.
+     * Nicht aus vergangenen Millisekunden gerechnet: Am Tag der Zeitumstellung läge das eine Stunde daneben.
+     */
+    fun minuteOn(day: Long, t: Long): Int {
+        val hours = Math.round((TripTracker.timeAt(t, 0) - TripTracker.timeAt(day, 0)) / 3_600_000.0)
+        return Math.round(hours / 24.0).toInt() * 1440 + minuteOfDay(t)
+    }
 
     /** Minuten ab Mitternacht (Wien) für einen Zeitstempel. */
     fun minuteOfDay(millis: Long): Int {

@@ -233,8 +233,9 @@ class TripTracker(
         missingCheckedTo = to
         val out = ArrayList<TripRecord>()
         for ((platform, name) in names) {
-            val plan = (timetable(platform.rbl, platform.line, now) ?: continue)
-                .map { timeAt(now, it) }.sorted()
+            // Plan des Tages von [to], nicht von [now]: Kurz nach Mitternacht fehlten sonst die letzten Fahrten davor
+            val plan = (timetable(platform.rbl, platform.line, to) ?: continue)
+                .map { timeAt(to, it) }.sorted()
             val live = seen[platform].orEmpty()
             for (p in plan) {
                 if (p <= from || p > to) continue
