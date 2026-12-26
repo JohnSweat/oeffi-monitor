@@ -427,6 +427,7 @@ class MainActivity : Activity() {
 
     /** Nur im Abfrage-Thread benutzt. Das Protokoll bekommt die ungefilterten Daten. */
     private val earlyDepartures = EarlyDepartures()
+    private val frozenForecasts = FrozenForecasts()
 
     /** Störungsmeldungen mit Zeiten, nur im Abfrage-Thread benutzt. */
     private var infoLines: Set<String> = emptySet()
@@ -461,7 +462,8 @@ class MainActivity : Activity() {
             val r = withTrafficInfos(monitor, selection, generation)
             outdated = generation != configGeneration
             if (!outdated) {
-                result = r.copy(boards = earlyDepartures.apply(r.boards, r.fetchedAt + r.clockOffset))
+                val at = r.fetchedAt + r.clockOffset
+                result = r.copy(boards = frozenForecasts.apply(earlyDepartures.apply(r.boards, at), at))
                 lastError = null
                 TabletStatus.lastLive = r.fetchedAt + r.clockOffset
                 TabletStatus.clockOffset = r.clockOffset

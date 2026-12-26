@@ -143,6 +143,8 @@ Tabellenziffern, damit Uhr und Minuten nicht springen.
   kommt erst, wenn der Bus näher ist.
 - Fährt ein Bus vor seiner Planzeit ab, melden die Wiener Linien danach bis zur Planzeit wieder die
   Planzeit. Die Tafel blendet ihn dann aus und zeigt den nächsten.
+- Manchmal melden die Wiener Linien eine alte Fahrt mit einer großen, eingefrorenen Verspätung („+72“).
+  Ab 20 Minuten zeigt die Tafel eine Verspätung nur, wenn sich die Prognose zwischen den Abfragen bewegt.
 - Meldet eine Linie eine Störung, steht der offizielle Grund mit Veröffentlichungszeit auf ihrer Tafel
   („Linie 13A, gemeldet 19:55: Falschparker (…)“). Er gilt für die Linie, nicht für einen bestimmten Bus.
 - Störungen der angezeigten Linien erscheinen als ockerfarbene Leiste unten,
