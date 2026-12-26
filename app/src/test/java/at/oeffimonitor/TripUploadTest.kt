@@ -100,6 +100,28 @@ class TripUploadTest {
         assertTrue(gh.files["README.md"]!!.contains("(statistik.md)"))
     }
 
+    @Test fun wiederAufgetauchteFahrtUeberschreibtNicht() {
+        val first = trip(noon, delay = min)
+        val again = first.copy(forecast = noon + 50 * min, lastSeen = noon + 50 * min)
+        val gh = FakeGitHub()
+        val store = TripStore(tmp.root).apply { add(first) }
+        upload(gh, store)
+        store.add(again)
+        upload(gh, store)
+        assertEquals(listOf(first), TripCsv.parseTrips(gh.files["daten/fahrten-2026-12.csv"]!!))
+        assertEquals(listOf(first), store.read("2026-12").trips)
+    }
+
+    @Test fun kurzVerschwundeneFahrtGiltMitDerNeuerenPrognose() {
+        val first = trip(noon, delay = min)
+        val later = first.copy(forecast = noon + 4 * min, lastSeen = noon + 4 * min)
+        val lost = first.copy(status = TripStatus.VANISHED)
+        val back = first.copy(forecast = noon + 30 * min, lastSeen = noon + 30 * min)
+        fun merged(a: TripRecord, b: TripRecord) = MonthData(listOf(a), emptyList()).merge(MonthData(listOf(b), emptyList())).trips.single()
+        assertEquals(later, merged(first, later))
+        assertEquals("war noch nicht abgefahren", back, merged(lost, back))
+    }
+
     @Test fun oeffentlichesRepoWirdAbgelehnt() {
         val gh = FakeGitHub(private = false)
         val store = TripStore(tmp.root).apply { add(trip(noon)) }

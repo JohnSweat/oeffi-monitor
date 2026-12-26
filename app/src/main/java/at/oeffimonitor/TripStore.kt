@@ -7,15 +7,29 @@ import java.util.TimeZone
 
 /** Inhalt eines Monats: Fahrten, Beobachtungszeiten und Störungsmeldungen (tageweise). */
 data class MonthData(val trips: List<TripRecord>, val coverage: List<Coverage>, val notices: List<LineNotice> = emptyList()) {
-    /** Vereinigt zwei Stände; bei derselben Fahrt gilt der Eintrag aus [newer]. */
+    /** Vereinigt zwei Stände; bei derselben Fahrt gilt in der Regel der Eintrag aus [newer]. */
     fun merge(newer: MonthData) = MonthData(
-        (trips + newer.trips).associateBy { it.key }.values.sortedWith(compareBy({ it.planned }, { it.line }, { it.rbl })),
+        (trips + newer.trips).groupBy { it.key }.values.map { same -> same.reduce(::pick) }.sortedWith(compareBy({ it.planned }, { it.line }, { it.rbl })),
         // Derselbe Zeitraum wird laufend verlängert: je Beginn gilt das späteste Ende
         (coverage + newer.coverage).groupBy { it.from }.map { (from, c) -> Coverage(from, c.maxOf { it.to }) }.sortedBy { it.from },
         (notices + newer.notices).groupBy { it.key to TripTracker.timeAt(it.from, 0) }.values
             .map { n -> n.last().copy(from = n.minOf { it.from }, to = n.maxOf { it.to }) }
             .sortedWith(compareBy({ it.from }, { it.line }, { it.id })),
     )
+}
+
+/** Taucht eine Fahrt nach so langer Pause wieder auf, war sie schon abgefahren. */
+private const val REAPPEARED_MS = 5 * 60_000L
+
+/**
+ * Welcher von zwei Einträgen derselben Fahrt gilt. Die API zeigt manchmal eine längst abgefahrene Fahrt
+ * noch einmal mit einer neuen Zeit (an echten Daten gesehen, 26.12.2026: fast eine Stunde später).
+ * Dann bleibt der erste Eintrag, sonst stünde dort eine Verspätung, die es nicht gab.
+ */
+private fun pick(older: TripRecord, newer: TripRecord): TripRecord {
+    val departed = older.status == TripStatus.FORECAST || older.status == TripStatus.PLAN_ONLY
+    val reappeared = older.lastSeen != null && newer.lastSeen != null && newer.lastSeen - older.lastSeen > REAPPEARED_MS
+    return if (departed && reappeared) older else newer
 }
 
 /** CSV-Format des Protokolls (Strichpunkt, UTF-8, Zeiten nach ISO 8601 in Wiener Zeit). */
