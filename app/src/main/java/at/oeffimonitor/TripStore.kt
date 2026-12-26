@@ -25,11 +25,13 @@ private const val REAPPEARED_MS = 5 * 60_000L
  * Welcher von zwei Einträgen derselben Fahrt gilt. Die API zeigt manchmal eine längst abgefahrene Fahrt
  * noch einmal mit einer neuen Zeit (an echten Daten gesehen, 26.12.2026: fast eine Stunde später).
  * Dann bleibt der erste Eintrag, sonst stünde dort eine Verspätung, die es nicht gab.
+ * Ein im Repo als eingefroren richtiggestellter Eintrag bleibt ebenso, solange die Fahrt nicht später noch einmal kam.
  */
 private fun pick(older: TripRecord, newer: TripRecord): TripRecord {
     val departed = older.status == TripStatus.FORECAST || older.status == TripStatus.PLAN_ONLY
     val reappeared = older.lastSeen != null && newer.lastSeen != null && newer.lastSeen - older.lastSeen > REAPPEARED_MS
-    return if (departed && reappeared) older else newer
+    val corrected = older.status == TripStatus.FROZEN && (newer.lastSeen ?: 0L) <= (older.lastSeen ?: 0L)
+    return if (departed && reappeared || corrected) older else newer
 }
 
 /** CSV-Format des Protokolls (Strichpunkt, UTF-8, Zeiten nach ISO 8601 in Wiener Zeit). */

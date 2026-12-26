@@ -69,6 +69,26 @@ class TripTrackerTest {
         assertNull("keine Verspätung behaupten", done.single().delayMinutes)
     }
 
+    /** Wie am 26.12.2026 gesehen: alte Fahrt mit einer auf die Sekunde festen Verschiebung. */
+    @Test fun eingefroreneVerspaetungIstKeineVerspaetung() {
+        val planned = noon - 60 * min
+        val real = planned + 4_304_000L
+        poll(noon, real + 3 * min) { t -> if (t <= real) listOf(dep(planned, real)) else emptyList() }
+        val r = done.single()
+        assertEquals(TripStatus.FROZEN, r.status)
+        assertEquals(real, r.forecast)
+        assertNull(r.delayMinutes)
+    }
+
+    @Test fun echteGrosseVerspaetungZaehlt() {
+        val planned = noon - 40 * min
+        // Die Prognose schwankt wie bei einem georteten Bus
+        fun real(t: Long) = noon + 10 * min + (t / min % 3) * 15_000L
+        poll(noon, noon + 14 * min) { t -> if (t <= real(t)) listOf(dep(planned, real(t))) else emptyList() }
+        assertEquals(TripStatus.FORECAST, done.single().status)
+        assertEquals(50, done.single().delayMinutes)
+    }
+
     @Test fun entfernteHaltestelleErzeugtKeineEintraege() {
         plan = intArrayOf(730, 750)
         poll(noon, noon + 5 * min) { listOf(dep(noon + 10 * min), dep(noon + 30 * min)) }
