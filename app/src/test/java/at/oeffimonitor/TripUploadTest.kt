@@ -88,6 +88,24 @@ class TripUploadTest {
         assertTrue(gh.files["README.md"]!!.contains("[Dezember 2026](2026-12.md)"))
     }
 
+    @Test fun zustandDesTabletsKommtAuchOhneNeueFahrten() {
+        val gh = FakeGitHub()
+        val store = TripStore(tmp.root)
+        TripUpload("a/b", gh::call) { "x" }.upload(store, noon, status = { "# Tablet\n" })
+        assertEquals("# Tablet\n", gh.files["tablet.md"])
+        assertEquals("ohne Fahrten nur der Zustand", setOf("tablet.md"), gh.files.keys)
+    }
+
+    @Test fun ablaufdatumDesSchluessels() {
+        val day = 24 * 60 * min
+        assertEquals(noon, TripUpload.parseExpiry("2026-12-15 11:00:00 UTC"))
+        assertEquals(noon, TripUpload.parseExpiry("2026-12-15 12:00:00 +0100"))
+        assertEquals(null, TripUpload.parseExpiry(null))
+        assertEquals(null, TripUpload.expiryWarning(noon + 15 * day, noon))
+        assertEquals("Protokoll-Schlüssel läuft am 25.12. ab", TripUpload.expiryWarning(noon + 10 * day, noon))
+        assertEquals("ohne Ablauf keine Warnung", null, TripUpload.expiryWarning(0L, noon))
+    }
+
     @Test fun statistikNimmtAuchDenVormonat() {
         val gh = FakeGitHub()
         val month = 30L * 24 * 60 * min

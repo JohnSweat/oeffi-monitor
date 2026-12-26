@@ -1,0 +1,57 @@
+name: Prüfen
+
+# Prüft jede Änderung, bevor sie auf main kommt. Alles auf main landet ohne weitere Rückfrage am
+# Tablet, und eine kaputte Version ließe sich dort im schlimmsten Fall nur per USB beheben.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pruefen-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pruefen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Tests und Probe-Build
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+          ./gradlew --no-daemon testReleaseUnitTest assembleRelease
+
+      - name: KVM für den Emulator freigeben
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Android 7 wie am Tablet
+      - name: App im Emulator starten
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 24
+          arch: x86_64
+          profile: Nexus 10
+          script: bash tools/emulator-test.sh app/build/outputs/apk/release/app-release.apk
+
+      - name: Bildschirmfoto und Protokoll
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator
+          path: emulator/
+          if-no-files-found: ignore

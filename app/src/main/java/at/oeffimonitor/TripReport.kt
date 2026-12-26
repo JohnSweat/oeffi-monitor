@@ -105,6 +105,7 @@ object TripReport {
         append("Der Öffi Monitor schreibt hier mit, wie pünktlich die Busse an den gewählten Haltestellen laut ")
         append("Wiener Linien sind. Diese Seiten entstehen automatisch, eigene Änderungen werden überschrieben.\n\n")
         append("**[Statistik: Wann ist welcher Bus zu spät?](statistik.md)**\n\n")
+        append("Läuft das Tablet? [Zustand des Tablets](tablet.md)\n\n")
         append("## Monate\n\n")
         months.sortedDescending().forEach { append("- [${monthName(it)}]($it.md) (alle Fahrten: [CSV](daten/fahrten-$it.csv))\n") }
         append("""

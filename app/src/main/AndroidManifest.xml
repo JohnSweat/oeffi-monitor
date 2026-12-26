@@ -60,6 +60,10 @@
         </receiver>
 
         <receiver
+            android:name=".WatchdogReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".UpdateResultReceiver"
             android:exported="false" />
     </application>

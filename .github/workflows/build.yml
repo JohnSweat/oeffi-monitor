@@ -83,10 +83,21 @@ jobs:
         run: |
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           chmod +x gradlew
-          ./gradlew --no-daemon assembleRelease
+          ./gradlew --no-daemon testReleaseUnitTest assembleRelease
           cp app/build/outputs/apk/release/app-release.apk oeffi-monitor.apk
           cp tools/install.bat install.bat
           rm -f "$RUNNER_TEMP/release.jks"
+
+      # Das Tablet nimmt nur Updates mit genau diesem Schlüssel an. Ein Release mit einem anderen
+      # hieße: per USB deinstallieren und neu einrichten. Dann lieber gar kein Release.
+      - name: Signatur prüfen
+        if: env.HAS_KEY == 'true'
+        run: |
+          want=$(grep -A1 'RELEASE_CERT_SHA256 =' app/src/main/java/at/oeffimonitor/Updater.kt | grep -oE '[0-9A-F]{64}' | tr 'A-F' 'a-f')
+          signer=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          got=$("$signer" verify --print-certs oeffi-monitor.apk | sed -n 's/.*certificate SHA-256 digest: //p' | head -1)
+          echo "erwartet $want, gefunden $got"
+          [ -n "$want" ] && [ "$want" = "$got" ]
 
       - name: APK als Artefakt hochladen
         if: env.HAS_KEY == 'true'

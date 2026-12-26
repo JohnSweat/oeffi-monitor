@@ -194,15 +194,10 @@ object Updater {
         try {
             val conn = open("https://api.github.com/repos/${BuildConfig.UPDATE_REPO}/releases/latest")
             conn.setRequestProperty("Accept", "application/vnd.github+json")
-            val json = try {
+            val json = Http.use(conn, 60_000L) {
                 val code = conn.responseCode
-                if (code != 200) {
-                    setStatus(ctx, "Prüfung fehlgeschlagen (HTTP $code)")
-                    return
-                }
+                if (code != 200) throw UpdateException("Prüfung fehlgeschlagen (HTTP $code)")
                 JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-            } finally {
-                conn.disconnect()
             }
 
             val tag = json.optString("tag_name")
@@ -257,14 +252,9 @@ object Updater {
 
             setStatus(ctx, "lade $tag …")
             val dl = open(downloadUrl)
-            try {
-                if (dl.responseCode != 200) {
-                    setStatus(ctx, "Download fehlgeschlagen (HTTP ${dl.responseCode})")
-                    return
-                }
+            Http.use(dl, 10 * 60_000L) {
+                if (dl.responseCode != 200) throw UpdateException("Download fehlgeschlagen (HTTP ${dl.responseCode})")
                 dl.inputStream.use { input -> file.outputStream().use { input.copyTo(it) } }
-            } finally {
-                dl.disconnect()
             }
             if (size > 0 && file.length() != size) {
                 setStatus(ctx, "$tag: Download unvollständig (${file.length()} von $size Bytes)")
@@ -292,6 +282,8 @@ object Updater {
             }
 
             install(ctx, file, tag, archiveCode)
+        } catch (e: UpdateException) {
+            setStatus(ctx, e.message!!)
         } catch (e: Exception) {
             setStatus(ctx, "Fehler: ${e.javaClass.simpleName} ${e.message ?: ""}".take(160))
         } finally {
@@ -335,6 +327,9 @@ object Updater {
         }
     }
 }
+
+/** Fehler mit einem Text, der so in den Einstellungen stehen kann. */
+private class UpdateException(message: String) : Exception(message)
 
 /** Ergebnis der Installation. Ohne Device Owner muss am Tablet einmal bestätigt werden. */
 class UpdateResultReceiver : BroadcastReceiver() {

@@ -107,6 +107,18 @@ class TripTrackerTest {
         assertNull(r.delayMinutes)
     }
 
+    /** Kurz nach Mitternacht gilt schon der Plan des neuen Tages, 23:58 steht aber noch im alten. */
+    @Test fun fehlendeFahrtKurzVorMitternacht() {
+        val midnight = noon + 12 * 60 * min
+        val t = TripTracker { _, _, now -> if (now < midnight) intArrayOf(23 * 60 + 58) else intArrayOf() }
+        var now = midnight - 40 * min
+        while (now <= midnight + 10 * min) {
+            done += t.ingest(listOf(LineBoard(1, "Teststraße", "99A", "Endstation", false, listOf(dep(midnight + 30 * min)))), emptyList(), now)
+            now += 20_000L
+        }
+        assertEquals(midnight - 2 * min, done.single { it.status == TripStatus.NOT_LIVE }.planned)
+    }
+
     @Test fun umZweiMinutenVerschobenerPlanIstKeineFehlendeFahrt() {
         plan = intArrayOf(750, 765)
         poll(noon, noon + 60 * min) { t -> listOf(32L, 47L).map { noon + it * min }.filter { it >= t }.map { dep(it, it + 1000) } }

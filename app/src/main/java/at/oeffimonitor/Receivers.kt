@@ -19,6 +19,8 @@ class AdminReceiver : DeviceAdminReceiver() {
 /** Startet den Monitor nach einem Neustart des Tablets bzw. nach einem App-Update. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        // Zuerst: Klappt der Start gleich darunter nicht, holt der Wächter ihn nach
+        Watchdog.schedule(context)
         // Von selbst gestartet bleibt der Bildschirm dunkel. Ausnahme: Das Update wurde gerade
         // am Tablet angestoßen, dann steht jemand davor und will das Ergebnis sehen.
         var standby = true
