@@ -130,6 +130,23 @@ class TripUploadTest {
         assertEquals(listOf(first), store.read("2026-12").trips)
     }
 
+    /** Im Repo richtiggestellt: Der alte Eintrag am Tablet darf das nicht zurücksetzen. */
+    @Test fun richtiggestellterEintragImRepoBleibt() {
+        val wrong = trip(noon, delay = 72 * min)
+        val fixed = wrong.copy(status = TripStatus.FROZEN)
+        val gh = FakeGitHub()
+        val store = TripStore(tmp.root).apply { add(wrong) }
+        upload(gh, store)
+        gh.files["daten/fahrten-2026-12.csv"] = TripCsv.trips(MonthData(listOf(fixed), emptyList()))
+        store.add(trip(noon + 30 * min))
+        upload(gh, store)
+        assertEquals(listOf(fixed, trip(noon + 30 * min)), TripCsv.parseTrips(gh.files["daten/fahrten-2026-12.csv"]!!))
+        assertEquals(fixed, store.read("2026-12").trips.first())
+        val page = gh.files["2026-12.md"]!!
+        assertFalse(page, page.contains("**72 min**"))
+        assertTrue(page, page.contains("- 12:00, Linie 99A, Teststraße Richtung Endstation; \"Nord\": zuletzt mit Abfahrt 13:12 gemeldet, aber die Prognose bewegte sich nicht."))
+    }
+
     @Test fun kurzVerschwundeneFahrtGiltMitDerNeuerenPrognose() {
         val first = trip(noon, delay = min)
         val later = first.copy(forecast = noon + 4 * min, lastSeen = noon + 4 * min)
