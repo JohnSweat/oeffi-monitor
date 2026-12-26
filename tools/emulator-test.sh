@@ -21,7 +21,6 @@ start
 wait_front || fail "App ist nach dem Start nicht vorne."
 sleep 40
 adb exec-out screencap -p > emulator/anzeige.png
-echo "BILD:$(base64 -w0 emulator/anzeige.png)" # nur für diesen Lauf
 in_front || fail "App ist nach 40 Sekunden nicht mehr vorne."
 adb shell dumpsys alarm | grep -q WatchdogReceiver || fail "Der Wächter ist nicht gestellt."
 [ "$(adb shell settings get global wifi_sleep_policy | tr -d '\r')" = 2 ] || fail "Die Kiosk-Rechte greifen nicht (WLAN-Einstellung)."
