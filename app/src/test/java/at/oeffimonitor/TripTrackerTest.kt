@@ -203,4 +203,88 @@ class TripTrackerTest {
         assertEquals(1, TrafficInfo.active(listOf(t), "99a", noon).size)
         assertEquals(0, TrafficInfo.active(listOf(t), "99A", noon + 60 * min).size)
     }
+
+    @Test fun fehlendeFahrtNichtWennTafelNichtMehrGeliefertWird() {
+        plan = intArrayOf(750) // 12:30
+        poll(noon, noon + 5 * min) { listOf(dep(noon + 60 * min)) }
+        var t = noon + 5 * min + 20_000L
+        while (t <= noon + 40 * min) {
+            done += tracker.ingest(emptyList(), emptyList(), t)
+            t += 20_000L
+        }
+        assertTrue(done.none { it.status == TripStatus.NOT_LIVE })
+    }
+
+    @Test fun fehlendeFahrtWirdNachgeholtSobaldFahrplanDaIst() {
+        plan = null
+        poll(noon, noon + 35 * min) { listOf(dep(noon + 60 * min)) }
+        assertTrue(done.none { it.status == TripStatus.NOT_LIVE })
+        plan = intArrayOf(745) // 12:25
+        done += tracker.ingest(listOf(LineBoard(1, "Teststraße", "99A", "Endstation", false, listOf(dep(noon + 60 * min)))), emptyList(), noon + 35 * min + 20_000L)
+        assertEquals(noon + 25 * min, done.single { it.status == TripStatus.NOT_LIVE }.planned)
+    }
+
+    @Test fun fehlendeFahrtUeberMitternachtNutztBeideTage() {
+        val midnight = noon + 12 * 60 * min
+        val t = TripTracker { _, _, now ->
+            if (now < midnight) intArrayOf(23 * 60 + 58) else intArrayOf(4)
+        }
+        var now = midnight - 30 * min
+        while (now <= midnight + 20 * min) {
+            done += t.ingest(listOf(LineBoard(1, "Teststraße", "99A", "Endstation", false, listOf(dep(midnight + 50 * min)))), emptyList(), now)
+            now += 20_000L
+        }
+        val missing = done.filter { it.status == TripStatus.NOT_LIVE }.map { it.planned }
+        assertEquals(listOf(midnight - 2 * min, midnight + 4 * min), missing)
+    }
+
+    @Test fun liveFahrtZaehltBeiGleichstandNurFuerFrueherePlanabfahrt() {
+        // Plan 12:20 und 12:30; live nur 12:25 (exakt je 5 min entfernt)
+        plan = intArrayOf(740, 750)
+        poll(noon, noon + 40 * min) { listOf(dep(noon + 25 * min)) }
+        val missing = done.filter { it.status == TripStatus.NOT_LIVE }.map { it.planned }
+        assertEquals(listOf(noon + 30 * min), missing)
+    }
+
+    @Test fun uhrRueckwaertssprungWirdAlsLueckeBehandelt() {
+        val planned = noon + 5 * min
+        poll(noon, noon + 2 * min) { listOf(dep(planned, planned + 4 * min)) }
+        val jumped = tracker.ingest(emptyList(), emptyList(), noon + min)
+        assertTrue(jumped.isEmpty())
+        assertEquals(noon + min, tracker.coverage!!.from)
+    }
+
+    @Test fun stauMarkiertErsteNichtEingefroreneAbfahrt() {
+        val frozenPlanned = noon - 60 * min
+        val frozenReal = frozenPlanned + 4_304_000L
+        val activePlanned = noon + 5 * min
+        val activeReal = activePlanned + 2 * min
+        poll(noon, activeReal + 3 * min, jam = true) { t ->
+            buildList {
+                if (t <= frozenReal) add(dep(frozenPlanned, frozenReal))
+                if (t <= activeReal) add(dep(activePlanned, activeReal))
+            }
+        }
+        val active = done.single { it.planned == activePlanned }
+        val frozen = done.single { it.planned == frozenPlanned }
+        assertTrue(active.jam)
+        assertTrue(!frozen.jam)
+    }
+
+    @Test fun resetLeertAuchEingefrorenePrognosen() {
+        val planned = noon - 30 * min
+        val late = planned + 40 * min
+        // Zwei Messpunkte mit Bewegung: ohne reset() bliebe die Fahrt 5 Minuten "lebendig"
+        done += tracker.ingest(listOf(LineBoard(1, "Teststraße", "99A", "Endstation", false, listOf(dep(planned, late)))), emptyList(), noon)
+        done += tracker.ingest(listOf(LineBoard(1, "Teststraße", "99A", "Endstation", false, listOf(dep(planned, late + 30_000L)))), emptyList(), noon + 20_000L)
+        tracker.reset()
+        // Nach reset() ist die alte Bewegung vergessen: einzelne starre Prognose ab +20 min ist sofort eingefroren
+        done += tracker.ingest(listOf(LineBoard(1, "Teststraße", "99A", "Endstation", false, listOf(dep(planned, late + 30_000L)))), emptyList(), noon + 40_000L)
+        var t = noon + 60_000L
+        while (t <= noon + 3 * min) {
+            done += tracker.ingest(emptyList(), emptyList(), t)
+            t += 20_000L
+        }
+        assertEquals(TripStatus.FROZEN, done.single().status)
+    }
 }

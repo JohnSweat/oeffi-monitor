@@ -86,7 +86,10 @@ jobs:
           ./gradlew --no-daemon testReleaseUnitTest assembleRelease
           cp app/build/outputs/apk/release/app-release.apk oeffi-monitor.apk
           cp tools/install.bat install.bat
-          rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Entschlüsselten Schlüssel aufräumen
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
 
       # Das Tablet nimmt nur Updates mit genau diesem Schlüssel an. Ein Release mit einem anderen
       # hieße: per USB deinstallieren und neu einrichten. Dann lieber gar kein Release.

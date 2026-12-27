@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
+import android.util.Log
 
 /**
  * Holt die App zurück, wenn sie nicht mehr läuft: nach einem Absturz, wenn Android sie beendet hat
@@ -31,19 +32,26 @@ object Watchdog {
             context, 2, Intent(context, WatchdogReceiver::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        am.setRepeating(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + EVERY_MS, EVERY_MS, pi)
+        am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + EVERY_MS, pi)
     }
 
     fun check(context: Context) {
         if (!isSilent(lastTick, SystemClock.elapsedRealtime())) return
-        context.startActivity(
-            Intent(context, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                .putExtra(MainActivity.EXTRA_STANDBY, true)
-        )
+        try {
+            context.startActivity(
+                Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(MainActivity.EXTRA_STANDBY, true)
+            )
+        } catch (e: Exception) {
+            Log.w("Watchdog", "Activity-Start fehlgeschlagen", e)
+        }
     }
 }
 
 class WatchdogReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) = Watchdog.check(context)
+    override fun onReceive(context: Context, intent: Intent) {
+        Watchdog.schedule(context)
+        Watchdog.check(context)
+    }
 }

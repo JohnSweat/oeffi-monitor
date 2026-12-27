@@ -1,6 +1,7 @@
 package at.oeffimonitor
 
 import android.content.Context
+import java.util.Locale
 
 /**
  * Einstellungen der App. Die Haltestellen werden bewusst nicht im Code hinterlegt, sondern
@@ -13,6 +14,37 @@ class Settings(context: Context) {
 
     companion object {
         const val REFRESH_SECONDS = 20
+        private val SELECTION_DELIMS = Regex("[;:|\\r\\n]+")
+
+        internal fun clampHour(hour: Int): Int = hour.coerceIn(0, 23)
+        internal fun clampScreenOffMinutes(minutes: Int): Int = minutes.coerceAtLeast(0)
+
+        internal fun cleanLineToken(s: String): String =
+            s.replace(SELECTION_DELIMS, "").trim().uppercase(Locale.ROOT)
+
+        internal fun encodeSelection(sel: Map<Int, Set<String>>): String =
+            sel.entries.joinToString(";") { (rbl, lines) ->
+                "$rbl:" + lines.map(::cleanLineToken).filter { it.isNotEmpty() }.joinToString("|")
+            }
+
+        internal fun decodeSelection(raw: String): LinkedHashMap<Int, Set<String>> {
+            val map = LinkedHashMap<Int, Set<String>>()
+            for (entry in raw.split(';')) {
+                val parts = entry.split(':')
+                val rbl = parts[0].trim().toIntOrNull() ?: continue
+                map[rbl] = parseLines(parts.getOrNull(1)?.replace('|', ','))
+            }
+            return map
+        }
+
+        internal fun parseInts(s: String?): List<Int> =
+            s.orEmpty().split(',', ';', ' ').mapNotNull { it.trim().toIntOrNull() }.distinct()
+
+        internal fun parseLines(s: String?): Set<String> =
+            s.orEmpty().split(',', ';', ' ')
+                .map { it.trim().uppercase(Locale.ROOT) }
+                .filter { it.isNotEmpty() }
+                .toSet()
     }
 
     /**
@@ -22,23 +54,18 @@ class Settings(context: Context) {
     var selection: LinkedHashMap<Int, Set<String>>
         get() {
             val raw = p.getString("selection", null)
-            val map = LinkedHashMap<Int, Set<String>>()
             if (raw == null) {
                 // Übernahme aus Version 1.0.x: RBL-Liste + gemeinsamer Linienfilter
+                val map = LinkedHashMap<Int, Set<String>>()
                 val oldLines = parseLines(p.getString("lines", null))
                 parseInts(p.getString("rbls", null)).forEach { map[it] = oldLines }
                 return map
             }
-            for (entry in raw.split(';')) {
-                val parts = entry.split(':')
-                val rbl = parts[0].trim().toIntOrNull() ?: continue
-                map[rbl] = parseLines(parts.getOrNull(1)?.replace('|', ','))
-            }
-            return map
+            return decodeSelection(raw)
         }
         set(v) {
             p.edit()
-                .putString("selection", v.entries.joinToString(";") { (rbl, lines) -> "$rbl:" + lines.joinToString("|") })
+                .putString("selection", encodeSelection(v))
                 .putString("rbls", v.keys.joinToString(", "))
                 .remove("lines")
                 .apply()
@@ -50,7 +77,7 @@ class Settings(context: Context) {
     /** Soll Linie [line] am Haltepunkt [rbl] angezeigt werden? */
     fun shows(sel: Map<Int, Set<String>>, rbl: Int, line: String): Boolean {
         val lines = sel[rbl] ?: return false
-        return lines.isEmpty() || line.uppercase() in lines
+        return lines.isEmpty() || line.uppercase(Locale.ROOT) in lines
     }
 
     /** Nachtmodus an/aus (Schlüssel aus Version 1.0.x übernommen). */
@@ -60,11 +87,11 @@ class Settings(context: Context) {
 
     /** Nachtmodus von … bis … Uhr (volle Stunden, Wiener Zeit). */
     var nightFrom: Int
-        get() = p.getInt("nightFrom", 23)
-        set(v) = p.edit().putInt("nightFrom", v).apply()
+        get() = clampHour(p.getInt("nightFrom", 23))
+        set(v) = p.edit().putInt("nightFrom", clampHour(v)).apply()
     var nightTo: Int
-        get() = p.getInt("nightTo", 6)
-        set(v) = p.edit().putInt("nightTo", v).apply()
+        get() = clampHour(p.getInt("nightTo", 6))
+        set(v) = p.edit().putInt("nightTo", clampHour(v)).apply()
 
     /** Nachts ganz schwarz statt nur gedimmt. */
     var nightBlack: Boolean
@@ -81,8 +108,8 @@ class Settings(context: Context) {
      * Minimum); Antippen schaltet ihn wieder ein. 0 = nie.
      */
     var screenOffMinutes: Int
-        get() = p.getInt("screenOffMin", 1)
-        set(v) = p.edit().putInt("screenOffMin", v).apply()
+        get() = clampScreenOffMinutes(p.getInt("screenOffMin", 1))
+        set(v) = p.edit().putInt("screenOffMin", clampScreenOffMinutes(v)).apply()
 
     var weatherEnabled: Boolean
         get() = p.getBoolean("weather", true)
@@ -123,9 +150,7 @@ class Settings(context: Context) {
         get() = p.getBoolean("kioskPaused", false)
         set(v) = p.edit().putBoolean("kioskPaused", v).apply()
 
-    fun parseInts(s: String?): List<Int> =
-        s.orEmpty().split(',', ';', ' ').mapNotNull { it.trim().toIntOrNull() }.distinct()
+    fun parseInts(s: String?): List<Int> = Companion.parseInts(s)
 
-    fun parseLines(s: String?): Set<String> =
-        s.orEmpty().split(',', ';', ' ').map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+    fun parseLines(s: String?): Set<String> = Companion.parseLines(s)
 }

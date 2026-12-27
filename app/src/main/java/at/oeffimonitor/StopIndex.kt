@@ -2,6 +2,7 @@ package at.oeffimonitor
 
 import android.content.Context
 import java.text.Normalizer
+import java.util.Collections
 import java.util.Locale
 
 /** Ein Haltepunkt: eine Linie in eine Richtung an einer Station. */
@@ -25,6 +26,11 @@ data class Station(
  * aus den offenen Daten der Wiener Linien) mit fehlertoleranter Suche.
  */
 object StopIndex {
+    private val COMBINING_MARKS = Regex("\\p{M}+")
+    private val STR_ABBR = Regex("str\\.(\\s|$)")
+    private val PL_ABBR = Regex("pl\\.(\\s|$)")
+    private val NON_ALNUM = Regex("[^a-z0-9]+")
+
     @Volatile private var stations: List<Station>? = null
     @Volatile private var byRbl: Map<Int, Pair<Station, List<Platform>>> = emptyMap()
 
@@ -40,7 +46,7 @@ object StopIndex {
             var plats = ArrayList<Platform>()
             fun flush() {
                 val n = name ?: return
-                if (plats.isNotEmpty()) list += Station(n, muni, plats, lat, lon)
+                if (plats.isNotEmpty()) list += Station(n, muni, Collections.unmodifiableList(plats), lat, lon)
             }
             context.assets.open("stops.tsv").bufferedReader(Charsets.UTF_8).useLines { lines ->
                 for (line in lines) {
@@ -62,11 +68,19 @@ object StopIndex {
                 }
             }
             flush()
-            val map = HashMap<Int, Pair<Station, MutableList<Platform>>>()
-            for (s in list) for (p in s.platforms) map.getOrPut(p.rbl) { s to mutableListOf() }.second += p
-            byRbl = map
-            stations = list
-            return list
+            val mutable = HashMap<Int, Pair<Station, MutableList<Platform>>>()
+            for (s in list) {
+                for (p in s.platforms) {
+                    val entry = mutable.getOrPut(p.rbl) { s to ArrayList() }
+                    if (entry.first === s) {
+                        entry.second += p
+                    }
+                }
+            }
+            byRbl = mutable.mapValues { (_, pair) -> pair.first to Collections.unmodifiableList(ArrayList(pair.second)) }
+            val frozen = Collections.unmodifiableList(list)
+            stations = frozen
+            return frozen
         }
     }
 
@@ -80,9 +94,9 @@ object StopIndex {
     fun normalize(s: String): String {
         var t = s.lowercase(Locale.GERMAN)
             .replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss")
-        t = Normalizer.normalize(t, Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
-        t = t.replace(Regex("str\\.(\\s|$)"), "strasse ").replace(Regex("pl\\.(\\s|$)"), "platz ")
-        return t.replace(Regex("[^a-z0-9]+"), " ").trim()
+        t = Normalizer.normalize(t, Normalizer.Form.NFD).replace(COMBINING_MARKS, "")
+        t = t.replace(STR_ABBR, "strasse ").replace(PL_ABBR, "platz ")
+        return t.replace(NON_ALNUM, " ").trim()
     }
 
     /** Erlaubte Tippfehler je nach Wortlänge. */
@@ -98,7 +112,9 @@ object StopIndex {
      * "nussdorf" = 1. Bricht ab, sobald [max] sicher überschritten ist.
      */
     fun distance(a: String, b: String, max: Int): Int {
-        if (kotlin.math.abs(a.length - b.length) > max) return max + 1
+        if (max < 0) return Int.MAX_VALUE
+        val exceeded = if (max == Int.MAX_VALUE) Int.MAX_VALUE else max + 1
+        if (kotlin.math.abs(a.length - b.length) > max) return exceeded
         val n = a.length
         val m = b.length
         var prev2 = IntArray(m + 1)
@@ -114,7 +130,7 @@ object StopIndex {
                 cur[j] = v
                 if (v < rowMin) rowMin = v
             }
-            if (rowMin > max) return max + 1
+            if (rowMin > max) return exceeded
             val t = prev2; prev2 = prev; prev = cur; cur = t
         }
         return prev[m]
@@ -164,6 +180,7 @@ object StopIndex {
      * @return Stationen, beste Treffer zuerst
      */
     fun search(context: Context, raw: String, limit: Int = 40): List<Station> {
+        if (limit <= 0) return emptyList()
         val all = load(context)
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return emptyList()

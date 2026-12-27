@@ -41,7 +41,7 @@ class TripUploadTest {
                 p.startsWith("/contents/") -> files[p.removePrefix("/contents/").substringBefore('?')]?.let { HttpReply(200, it) } ?: HttpReply(404, "")
                 p == "/git/trees" -> { pending = JSONObject(body!!).getJSONArray("tree"); ok(JSONObject().put("sha", "t1")) }
                 p == "/git/commits" -> ok(JSONObject().put("sha", "c${commits + 1}"))
-                method == "PATCH" -> if (conflicts-- > 0) HttpReply(422, "{}") else {
+                method == "PATCH" -> if (conflicts-- > 0) HttpReply(422, """{"message":"Update is not a fast forward"}""") else {
                     for (i in 0 until pending.length()) pending.getJSONObject(i).let { files[it.getString("path")] = it.getString("content") }
                     commits++; head = "c$commits"
                     ok(JSONObject())
@@ -207,5 +207,91 @@ class TripUploadTest {
         val page = TripReport.month("2026-12", MonthData(emptyList(), emptyList(),
             listOf(notice.copy(created = null, updated = null, start = null, end = null))), noon)
         assertTrue(page.contains("| keine Angabe | 99A | Falschparker (Ort) | Linie 99A; \"Text\" | keine Angabe | 12:00–12:30 |"))
+    }
+
+    @Test fun repoNamePrueftUndKonstruktorWeistUngueltigeAb() {
+        assertTrue(TripUpload.REPO_NAME.matches("a/b"))
+        assertTrue(TripUpload.REPO_NAME.matches("owner-1/repo.name_2"))
+        assertTrue(TripUpload.REPO_NAME.matches("a/b..c"))
+        assertTrue(TripUpload.REPO_NAME.matches("a/.hidden"))
+        assertFalse(TripUpload.REPO_NAME.matches("a/."))
+        assertFalse(TripUpload.REPO_NAME.matches("a/.."))
+        assertFalse(TripUpload.REPO_NAME.matches("../b"))
+        try {
+            TripUpload("a/..", { _, _, _, _ -> HttpReply(200, "{}") }) { "x" }
+            fail("expected IllegalArgumentException")
+        } catch (_: IllegalArgumentException) {
+        }
+    }
+
+    @Test fun isoAblaufdatumUndBereitsAbgelaufenWarnung() {
+        val day = 24 * 60 * min
+        assertEquals(noon, TripUpload.parseExpiry("2026-12-15 12:00:00 +01:00"))
+        assertEquals(noon, TripUpload.parseExpiry("2026-12-15T11:00:00Z"))
+        assertEquals(noon, TripUpload.parseExpiry("2026-12-15T12:00:00+01:00"))
+        assertEquals("Protokoll-Schlüssel ist am 14.12. abgelaufen", TripUpload.expiryWarning(noon - day, noon))
+    }
+
+    @Test fun branchUndPfadWerdenUrlCodiert() {
+        val seenPaths = ArrayList<String>()
+        val store = TripStore(tmp.root).apply { add(trip(noon)) }
+        val up = TripUpload("a/b", { method, path, _, _ ->
+            seenPaths += "$method $path"
+            when {
+                path == "/repos/a/b" -> HttpReply(200, JSONObject().put("private", true).put("default_branch", "feat/my branch").toString())
+                path.startsWith("/repos/a/b/git/ref/heads/") -> HttpReply(200, JSONObject().put("object", JSONObject().put("sha", "c0")).toString())
+                path.startsWith("/repos/a/b/git/commits/") && method == "GET" -> HttpReply(200, JSONObject().put("tree", JSONObject().put("sha", "t0")).toString())
+                path.startsWith("/repos/a/b/git/trees/t0") -> HttpReply(200, JSONObject().put("tree", JSONArray()).toString())
+                path.startsWith("/repos/a/b/contents/") -> HttpReply(404, "")
+                path == "/repos/a/b/git/trees" -> HttpReply(200, JSONObject().put("sha", "t1").toString())
+                path == "/repos/a/b/git/commits" -> HttpReply(200, JSONObject().put("sha", "c1").toString())
+                method == "PATCH" -> HttpReply(200, "{}")
+                else -> HttpReply(404, "")
+            }
+        }) { "x" }
+        assertEquals(1, up.upload(store, noon))
+        assertTrue(seenPaths.any { it == "GET /repos/a/b/git/ref/heads/feat/my%20branch" })
+        assertTrue(seenPaths.any { it == "PATCH /repos/a/b/git/refs/heads/feat/my%20branch" })
+    }
+
+    @Test fun statistikFuehrtAelterenMonatRemoteUndLokalZusammen() {
+        val gh = FakeGitHub()
+        val month = 30L * 24 * 60 * min
+        val oldRemote = trip(noon - month)
+        val oldLocal = trip(noon - month + 10 * min)
+        val first = TripStore(tmp.newFolder()).apply { add(oldRemote) }
+        upload(gh, first)
+        // Zweites Tablet hat im Vormonat eine andere Fahrt (nicht dirty), und im aktuellen Monat eine neue
+        val second = TripStore(tmp.newFolder())
+        second.markUploaded("2026-11", MonthData(listOf(oldLocal), emptyList()))
+        second.add(trip(noon))
+        upload(gh, second)
+        val stats = gh.files["statistik.md"]!!
+        assertTrue(stats, stats.contains("Fahrten mit Prognose: 3,"))
+    }
+
+    @Test fun fehler422OhneFastForwardBrichtSofortAb() {
+        var patchCalls = 0
+        val store = TripStore(tmp.root).apply { add(trip(noon)) }
+        val up = TripUpload("a/b", { method, path, _, _ ->
+            when {
+                path == "/repos/a/b" -> HttpReply(200, JSONObject().put("private", true).put("default_branch", "main").toString())
+                path == "/repos/a/b/git/ref/heads/main" -> HttpReply(200, JSONObject().put("object", JSONObject().put("sha", "c0")).toString())
+                path == "/repos/a/b/git/commits/c0" -> HttpReply(200, JSONObject().put("tree", JSONObject().put("sha", "t0")).toString())
+                path == "/repos/a/b/git/trees/t0" -> HttpReply(200, JSONObject().put("tree", JSONArray()).toString())
+                path.startsWith("/repos/a/b/contents/") -> HttpReply(404, "")
+                path == "/repos/a/b/git/trees" -> HttpReply(200, JSONObject().put("sha", "t1").toString())
+                path == "/repos/a/b/git/commits" -> HttpReply(200, JSONObject().put("sha", "c1").toString())
+                method == "PATCH" -> { patchCalls++; HttpReply(422, """{"message":"Validation Failed"}""") }
+                else -> HttpReply(404, "")
+            }
+        }) { "x" }
+        try {
+            up.upload(store, noon)
+            fail("expected UploadException")
+        } catch (e: UploadException) {
+            assertTrue(e.message!!.contains("422"))
+        }
+        assertEquals(1, patchCalls)
     }
 }

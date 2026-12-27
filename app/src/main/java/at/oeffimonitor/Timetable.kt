@@ -21,18 +21,26 @@ import java.util.zip.GZIPInputStream
 object Timetable {
     private const val FILE = "fahrplan.tsv.gz"
     private const val MAX_AGE_MS = 20 * 60 * 60_000L
+    private const val RETRY_INTERVAL_MS = 60 * 60_000L
+    private const val MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024L
     private val vienna: TimeZone = TimeZone.getTimeZone("Europe/Vienna")
 
-    /** Tage (JJJJMMTT) → je (RBL, Linie) die Abfahrtsminuten des Betriebstags. */
-    @Volatile private var dates: List<String> = emptyList()
-    @Volatile private var plans: Map<Pair<Int, String>, Map<Int, IntArray>> = emptyMap()
-    @Volatile private var loadedFor: Set<Int> = emptySet()
-    @Volatile private var loadedFileTime = 0L
-    /** Tage (JJJJMMTT), für die die Datei überhaupt Abfahrten enthält (alle Haltepunkte). */
-    @Volatile private var covered: Set<String> = emptySet()
+    internal data class Snapshot(
+        /** Tage (JJJJMMTT) → je (RBL, Linie) die Abfahrtsminuten des Betriebstags. */
+        val dates: List<String> = emptyList(),
+        val plans: Map<Pair<Int, String>, Map<Int, IntArray>> = emptyMap(),
+        /** Tage (JJJJMMTT), für die die Datei überhaupt Abfahrten enthält (alle Haltepunkte). */
+        val covered: Set<String> = emptySet(),
+        val loadedFor: Set<Int> = emptySet(),
+        val loadedFileTime: Long = 0L,
+        val version: Long = 0L,
+    )
+
+    @Volatile private var snapshot = Snapshot()
     @Volatile private var lastDownloadFailed = false
     @Volatile private var checked = false
-    private var lastDownloadTry = 0L
+    private var lastDownloadTry: Long? = null
+    private var lastDownloadOkElapsed: Long? = null
 
     @Volatile var status: String = "noch nicht geladen"
         private set
@@ -42,33 +50,54 @@ object Timetable {
     private fun dayKey(millis: Long): String =
         SimpleDateFormat("yyyyMMdd", Locale.US).apply { timeZone = vienna }.format(millis)
 
+    private fun previousDayKey(millis: Long): String {
+        val c = Calendar.getInstance(vienna).apply {
+            timeInMillis = millis
+            add(Calendar.DAY_OF_MONTH, -1)
+        }
+        return dayKey(c.timeInMillis)
+    }
+
     /** Läuft im Hintergrund-Thread: lädt bei Bedarf neu herunter und liest die gewählten Haltepunkte. */
     fun refresh(context: Context, rbls: Set<Int>, now: Long) {
         val f = file(context)
+        val snap = snapshot
         val today = dayKey(now)
+        val elapsed = SystemClock.elapsedRealtime()
+        val retryAllowed = lastDownloadTry?.let { elapsed - it > RETRY_INTERVAL_MS || elapsed < it } ?: true
         // Fehlt der heutige Tag (alte Datei oder Datenlücke der Wiener Linien), höchstens
         // stündlich neu versuchen statt bei jeder Prüfung 1 MB zu laden
-        val missingToday = loadedFileTime != 0L && f.lastModified() == loadedFileTime && today !in covered &&
-            SystemClock.elapsedRealtime() - lastDownloadTry > 60 * 60_000L
-        val needDownload = !f.exists() || System.currentTimeMillis() - f.lastModified() > MAX_AGE_MS || missingToday
+        val missingToday = snap.loadedFileTime != 0L && f.lastModified() == snap.loadedFileTime &&
+            today !in snap.covered && retryAllowed
+        val okElapsed = lastDownloadOkElapsed
+        val tooOld = if (okElapsed != null) {
+            elapsed - okElapsed > MAX_AGE_MS || elapsed < okElapsed
+        } else {
+            val age = now - f.lastModified()
+            age < 0L || age > MAX_AGE_MS
+        }
+        val needDownload = !f.exists() || ((tooOld || missingToday) && retryAllowed)
+        var downloaded = false
         if (needDownload) {
-            lastDownloadTry = SystemClock.elapsedRealtime()
+            lastDownloadTry = elapsed
             try {
                 download(f)
                 lastDownloadFailed = false
+                lastDownloadOkElapsed = SystemClock.elapsedRealtime()
+                downloaded = true
             } catch (e: Exception) {
                 lastDownloadFailed = true
                 status = "Download fehlgeschlagen: ${e.javaClass.simpleName} ${e.message ?: ""}".take(120)
             }
         }
-        if (f.exists() && (rbls != loadedFor || f.lastModified() != loadedFileTime)) {
+        if (f.exists() && (downloaded || rbls != snap.loadedFor || f.lastModified() != snap.loadedFileTime)) {
             try {
-                parse(f, rbls)
-                loadedFor = rbls
-                loadedFileTime = f.lastModified()
-                val days = covered.sorted()
+                val fileTime = f.lastModified()
+                val next = parse(f, rbls, fileTime, snap.version + 1L)
+                snapshot = next
+                val days = next.covered.sorted()
                 status = if (days.isEmpty()) "Fahrplandatei ohne Abfahrten (Datenlücke der Wiener Linien)"
-                else "Fahrplan ${days.first()}–${days.last()}, ${plans.size} Linien"
+                else "Fahrplan ${days.first()}–${days.last()}, ${next.plans.size} Linien"
             } catch (e: Exception) {
                 status = "Fahrplan unlesbar: ${e.javaClass.simpleName}"
             }
@@ -81,7 +110,7 @@ object Timetable {
      * Live-Abfahrten der Wiener Linien laufen davon unabhängig weiter.
      */
     fun problem(now: Long): String? {
-        if (!checked || dayKey(now) in covered) return null
+        if (!checked || dayKey(now) in snapshot.covered) return null
         return if (lastDownloadFailed) "Busplan fehlt: Fahrplan nicht geladen"
         else "Busplan fehlt: Wiener Linien ohne Fahrplan für heute"
     }
@@ -97,47 +126,85 @@ object Timetable {
         Http.use(conn, 5 * 60_000L) {
             if (conn.responseCode != 200) throw RuntimeException("HTTP ${conn.responseCode}")
             val tmp = File(target.parentFile, "$FILE.tmp")
-            conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
-            // Prüfen, ob die Datei vollständig und lesbar ist, bevor sie die alte ersetzt
-            GZIPInputStream(tmp.inputStream()).bufferedReader().use { r ->
-                if (r.readLine()?.startsWith("V\t") != true) throw RuntimeException("ungültige Datei")
-                while (r.readLine() != null) { /* bis zum Ende lesen = Prüfsumme prüfen */ }
+            var renamed = false
+            try {
+                conn.inputStream.use { input ->
+                    java.io.FileOutputStream(tmp).use { output ->
+                        val buf = ByteArray(8192)
+                        var total = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > MAX_DOWNLOAD_BYTES) throw RuntimeException("Datei zu groß")
+                            output.write(buf, 0, n)
+                        }
+                        output.flush()
+                        output.fd.sync()
+                    }
+                }
+                // Prüfen, ob die Datei vollständig und lesbar ist, bevor sie die alte ersetzt
+                GZIPInputStream(tmp.inputStream()).bufferedReader(Charsets.UTF_8).use { r ->
+                    if (r.readLine()?.startsWith("V\t") != true) throw RuntimeException("ungültige Datei")
+                    var hasDates = false
+                    while (true) {
+                        val line = r.readLine() ?: break
+                        if (line.startsWith("D\t")) hasDates = true
+                    }
+                    if (!hasDates) throw RuntimeException("ungültige Datei")
+                }
+                if (!tmp.renameTo(target)) throw RuntimeException("Speichern fehlgeschlagen")
+                renamed = true
+            } finally {
+                if (!renamed) tmp.delete()
             }
-            if (!tmp.renameTo(target)) throw RuntimeException("Speichern fehlgeschlagen")
         }
     }
 
-    private fun parse(f: File, rbls: Set<Int>) {
+    private fun parse(f: File, rbls: Set<Int>, fileTime: Long, version: Long): Snapshot =
+        GZIPInputStream(f.inputStream(), 1 shl 16).bufferedReader(Charsets.UTF_8).useLines { lines ->
+            parseLines(lines, rbls, fileTime, version)
+        }
+
+    internal fun parseLines(lines: Sequence<String>, rbls: Set<Int>, fileTime: Long = 0L, version: Long = 1L): Snapshot {
         var ds: List<String> = emptyList()
         val dayIdx = HashSet<Int>()
         val result = HashMap<Pair<Int, String>, HashMap<Int, IntArray>>()
         var current: HashMap<Int, IntArray>? = null
-        GZIPInputStream(f.inputStream(), 1 shl 16).bufferedReader(Charsets.UTF_8).useLines { lines ->
-            for (line in lines) {
-                when {
-                    line.startsWith("R\t") -> {
-                        val p = line.split('\t')
-                        val rbl = p.getOrNull(1)?.toIntOrNull()
-                        current = if (rbl != null && rbl in rbls) {
-                            result.getOrPut(rbl to p.getOrNull(2).orEmpty().uppercase()) { HashMap() }
-                        } else null
-                    }
-                    line.startsWith("T\t") -> {
-                        val tab = line.indexOf('\t', 2)
-                        if (tab > 2) line.substring(2, tab).split(',').forEach { d -> d.toIntOrNull()?.let { dayIdx += it } }
-                        val target = current ?: continue
-                        val p = line.split('\t')
-                        if (p.size < 3) continue
-                        val mins = p[2].split(',').mapNotNull { it.toIntOrNull() }.toIntArray()
-                        p[1].split(',').mapNotNull { it.toIntOrNull() }.forEach { target[it] = mins }
-                    }
-                    line.startsWith("D\t") -> ds = line.split('\t').drop(1)
+        for (line in lines) {
+            when {
+                line.startsWith("R\t") -> {
+                    val p = line.split('\t')
+                    val rbl = p.getOrNull(1)?.toIntOrNull()
+                    current = if (rbl != null && rbl in rbls) {
+                        result.getOrPut(rbl to p.getOrNull(2).orEmpty().uppercase(Locale.ROOT)) { HashMap() }
+                    } else null
                 }
+                line.startsWith("T\t") -> {
+                    val p = line.split('\t')
+                    if (p.size < 3) continue
+                    val days = p[1].split(',').mapNotNull { it.toIntOrNull() }
+                    if (days.isEmpty()) continue
+                    dayIdx.addAll(days)
+                    val target = current ?: continue
+                    val mins = p[2].split(',').mapNotNull { it.toIntOrNull() }.toIntArray()
+                    days.forEach { target[it] = mins }
+                }
+                line.startsWith("D\t") -> ds = line.split('\t').drop(1)
             }
         }
-        dates = ds
-        plans = result
-        covered = dayIdx.mapNotNull { ds.getOrNull(it) }.toSet()
+        return Snapshot(
+            dates = ds,
+            plans = result,
+            covered = dayIdx.mapNotNull { ds.getOrNull(it) }.toSet(),
+            loadedFor = rbls.toSet(),
+            loadedFileTime = fileTime,
+            version = version,
+        )
+    }
+
+    internal fun setSnapshotForTest(lines: Sequence<String>, rbls: Set<Int>) {
+        snapshot = parseLines(lines, rbls, 1L, snapshot.version + 1L)
     }
 
     /**
@@ -146,10 +213,11 @@ object Timetable {
      * werden auf heute umgerechnet. Null, wenn kein Fahrplan vorliegt.
      */
     fun minutesAround(rbl: Int, line: String, now: Long): IntArray? {
-        val ds = dates
-        val plan = plans[rbl to line.uppercase()] ?: return null
+        val snap = snapshot
+        val ds = snap.dates
+        val plan = snap.plans[rbl to line.uppercase(Locale.ROOT)] ?: return null
         val today = dayKey(now)
-        val yesterday = dayKey(now - 24 * 60 * 60_000L)
+        val yesterday = previousDayKey(now)
         val ti = ds.indexOf(today)
         val yi = ds.indexOf(yesterday)
         if (ti < 0) return null
@@ -160,10 +228,10 @@ object Timetable {
         return list.distinct().sorted().toIntArray()
     }
 
-    fun hasData(): Boolean = plans.isNotEmpty()
+    fun hasData(): Boolean = snapshot.plans.isNotEmpty()
 
     /** Ändert sich, wenn neue Fahrplandaten gelesen wurden (für das Neuzeichnen). */
-    fun version(): Long = loadedFileTime xor loadedFor.hashCode().toLong()
+    fun version(): Long = snapshot.version
 
     /**
      * Uhrzeit von [t] als Minuten ab Mitternacht (Wien) des Tages von [day], am Folgetag ab 1440.

@@ -23,8 +23,30 @@ object TripStats {
     private const val NO_REASON = "kein Grund gemeldet"
 
     private val vienna = TimeZone.getTimeZone("Europe/Vienna")
+    private val LINE_KEY = Regex("^([^0-9]*)(\\d+)(.*)$")
     private fun fmt(p: String) = SimpleDateFormat(p, Locale("de", "AT")).apply { timeZone = vienna }
-    private fun cell(s: String) = s.replace("|", "\\|").replace(Regex("\\s+"), " ").trim()
+    private fun flat(s: String) = s.replace(Regex("\\s+"), " ").trim()
+    private fun cell(s: String) = flat(s).replace("\\", "\\\\").replace("|", "\\|")
+    private fun html(s: String) = flat(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    private fun compareLines(a: String, b: String): Int {
+        val ma = LINE_KEY.matchEntire(a)
+        val mb = LINE_KEY.matchEntire(b)
+        if (ma != null && mb != null) {
+            val prefix = ma.groupValues[1].compareTo(mb.groupValues[1])
+            if (prefix != 0) return prefix
+            val num = (ma.groupValues[2].toIntOrNull() ?: 0).compareTo(mb.groupValues[2].toIntOrNull() ?: 0)
+            if (num != 0) return num
+            val suffix = ma.groupValues[3].compareTo(mb.groupValues[3])
+            if (suffix != 0) return suffix
+        }
+        return a.compareTo(b)
+    }
+
+    private fun mostCommon(values: List<String>): String =
+        values.groupingBy { it }.eachCount().entries
+            .sortedWith(compareBy({ -it.value }, { it.key }))
+            .first().key
 
     /** Beginn des ausgewerteten Zeitraums. */
     fun from(now: Long): Long = TripTracker.timeAt(now, -WEEKS * 7 * 24 * 60)
@@ -97,14 +119,30 @@ object TripStats {
         append(" [Was die Angaben bedeuten](README.md)\n\n")
         append("Grundlage ist die **letzte Prognose der Wiener Linien vor der Abfahrt**, keine gemessene Abfahrt.\n")
 
-        class Slot(val first: TripRecord, val time: String, val day: Int, val group: Group)
-        val platforms = trips.groupBy { it.line to it.rbl }.toSortedMap(compareBy({ it.first }, { it.second }))
-        val slots = platforms.values.flatMap { p ->
+        data class PlatformInfo(val line: String, val rbl: Int, val stop: String, val towards: String)
+        class Slot(val platform: PlatformInfo, val time: String, val day: Int, val group: Group)
+
+        val platformOrder = Comparator<Pair<String, Int>> { a, b ->
+            compareLines(a.first, b.first).takeIf { it != 0 } ?: a.second.compareTo(b.second)
+        }
+        val platforms = trips.groupBy { it.line to it.rbl }.toSortedMap(platformOrder)
+        val platformInfos = platforms.entries.associate { (k, p) ->
+            k to PlatformInfo(k.first, k.second, mostCommon(p.map { it.stop }), mostCommon(p.map { it.towards }))
+        }
+        val slots = platforms.entries.flatMap { (k, p) ->
+            val info = platformInfos.getValue(k)
             p.groupBy { hm.format(it.planned) }.toSortedMap().flatMap { (time, t) ->
                 val byDay = t.groupBy { day(it.planned) }.toSortedMap().toMutableMap()
                 t.filter { day(it.planned) < 5 }.let { if (it.isNotEmpty()) byDay[WORKDAYS] = it }
-                byDay.map { (d, g) -> Slot(p.last(), time, d, Group(g)) }
+                byDay.map { (d, g) -> Slot(info, time, d, Group(g)) }
             }
+        }
+
+        val slotOrder = Comparator<Slot> { a, b ->
+            compareLines(a.platform.line, b.platform.line).takeIf { it != 0 }
+                ?: a.platform.rbl.compareTo(b.platform.rbl).takeIf { it != 0 }
+                ?: a.time.compareTo(b.time).takeIf { it != 0 }
+                ?: (if (a.day == WORKDAYS) -1 else a.day).compareTo(if (b.day == WORKDAYS) -1 else b.day)
         }
 
         fun table(title: String, head: String, none: String, affected: (TripRecord) -> Boolean) {
@@ -117,8 +155,8 @@ object TripStats {
                 return
             }
             append("| Linie | Haltestelle | Richtung | Tag | Planzeit | $head | Typisch | Offizielle Meldungen zur selben Zeit |\n|---|---|---|---|---|---:|---:|---|\n")
-            for (s in found.sortedWith(compareBy({ it.first.line }, { it.first.rbl }, { it.time }, { if (it.day == WORKDAYS) -1 else it.day }))) {
-                append("| ${cell(s.first.line)} | ${cell(s.first.stop)} | ${cell(s.first.towards)} | ${DAYS[s.day]} | **${s.time}** | ")
+            for (s in found.sortedWith(slotOrder)) {
+                append("| ${cell(s.platform.line)} | ${cell(s.platform.stop)} | ${cell(s.platform.towards)} | ${DAYS[s.day]} | **${s.time}** | ")
                 val hit = s.group.trips.filter(affected)
                 append("${hit.size} von ${s.group.n} | **${minutes(s.group.typical)}** | ${cell(reasons(hit))} |\n")
             }
@@ -129,10 +167,10 @@ object TripStats {
         append("\n## Jede Abfahrt nach Wochentag\n\n")
         append("„+5 min (7/8)“ heißt: typisch 5 Minuten zu spät, 7 von 8 Fahrten waren ${TripReport.LATE_MINUTES} Minuten oder mehr zu spät. ")
         append("**Fett** ist, was als regelmäßig zu spät gilt. Leer heißt: keine Fahrt mit Prognose beobachtet.\n")
-        for (p in platforms.values) {
-            val own = slots.filter { it.first === p.last() }
+        for (info in platformInfos.values) {
+            val own = slots.filter { it.platform == info }
             val days = (0..WORKDAYS).filter { d -> own.any { it.day == d } }
-            append("\n<details>\n<summary>Linie ${cell(p.last().line)}, ${cell(p.last().stop)} Richtung ${cell(p.last().towards)}</summary>\n\n")
+            append("\n<details>\n<summary>Linie ${html(info.line)}, ${html(info.stop)} Richtung ${html(info.towards)}</summary>\n\n")
             append("| Planzeit | ${days.joinToString(" | ") { SHORT[it] }} |\n|---|${days.joinToString("") { "---|" }}\n")
             own.groupBy { it.time }.toSortedMap().forEach { (time, row) ->
                 append("| $time |")
@@ -147,16 +185,21 @@ object TripStats {
         }
 
         append("\n## Offizielle Meldungen der Wiener Linien\n\n")
-        val late = trips.filter(::late)
-        if (late.isNotEmpty()) append("Zu den ${late.size} Fahrten ab ${TripReport.LATE_MINUTES} Minuten Verspätung: ${reasons(late)}.\n\n")
+        val lateTrips = trips.filter(::late)
+        if (lateTrips.isNotEmpty()) append("Zu den ${lateTrips.size} Fahrten ab ${TripReport.LATE_MINUTES} Minuten Verspätung: ${reasons(lateTrips)}.\n\n")
         // Geänderter Wortlaut und jeder Tag sind eigene Einträge, gezählt wird jede Meldung einmal
         val notices = data.notices.filter { it.to >= since }
         if (notices.isEmpty()) append("In diesem Zeitraum gab es keine Meldung zu den beobachteten Linien.\n")
         else {
             append("| Linie | Grund | Meldungen | Zuletzt in den Live-Daten |\n|---|---|---:|---|\n")
+            val noticeOrder = Comparator<Triple<Pair<String, String>, Int, Long>> { a, b ->
+                compareLines(a.first.first, b.first.first).takeIf { it != 0 }
+                    ?: (-a.second).compareTo(-b.second).takeIf { it != 0 }
+                    ?: a.first.second.compareTo(b.first.second)
+            }
             notices.groupBy { it.line to kind(it.reason) }.entries
                 .map { (k, v) -> Triple(k, v.distinctBy { it.id.ifEmpty { it.text } }.size, v.maxOf { it.to }) }
-                .sortedWith(compareBy({ it.first.first }, { -it.second }, { it.first.second }))
+                .sortedWith(noticeOrder)
                 .forEach { (k, count, last) -> append("| ${cell(k.first)} | ${cell(k.second)} | $count | ${date.format(last)} |\n") }
             append("\nDer genaue Wortlaut mit Uhrzeit steht auf der Seite des jeweiligen Monats.\n")
         }

@@ -44,7 +44,7 @@ data class TripRecord(
     /** Ohne Ziel: Das ändert die API manchmal, während die Fahrt schon angezeigt wird. */
     val key: String get() = "$planned|$line|$rbl"
 
-    /** Verspätung in vollen Minuten, abgerundet (2:59 min = 2). Null, wenn nicht belegt. */
+    /** Verspätung in vollen Minuten, zur Null hin abgeschnitten (+2:59 min = 2, −1:26 min = −1). Null, wenn nicht belegt. */
     val delayMinutes: Int?
         get() = if (status == TripStatus.FORECAST && forecast != null) ((forecast - planned) / 60_000L).toInt() else null
 }
@@ -112,6 +112,14 @@ class TripTracker(
 
     private data class Platform(val rbl: Int, val line: String)
 
+    private class PlatformState(
+        var stop: String,
+        var towards: String,
+        var lastBoard: Long,
+        var continuousFrom: Long,
+        var checkedTo: Long,
+    )
+
     private class Open(
         val planned: Long, val platform: Platform,
         var stop: String, var towards: String, var forecast: Long, var realtime: Boolean,
@@ -130,29 +138,33 @@ class TripTracker(
     private val open = LinkedHashMap<Pair<Platform, Long>, Open>()
     /** Alle zuletzt gesehenen Planzeiten je Tafel, um fehlende Fahrten zu erkennen. */
     private val seen = HashMap<Platform, HashSet<Long>>()
-    /** Haltestellenname und Ziel je Tafel. */
-    private val names = HashMap<Platform, Pair<String, String>>()
+    /** Haltestellenname, Ziel und Prüfstand je Tafel. */
+    private val platforms = HashMap<Platform, PlatformState>()
     private val infos = LinkedHashMap<String, Info>()
-    /** Bis zu diesem Planzeitpunkt ist schon geprüft, ob Fahrten fehlen. */
-    private var missingCheckedTo = 0L
 
     /** Aktueller lückenloser Beobachtungszeitraum. */
-    var coverage: Coverage? = null
+    @Volatile var coverage: Coverage? = null
         private set
 
     /** Nach geänderter Auswahl: Entfernte Haltestellen dürfen nicht als verschwundene Fahrten erscheinen. */
-    fun reset() {
-        open.clear(); seen.clear(); names.clear(); infos.clear()
+    @Synchronized fun reset() {
+        open.clear(); seen.clear(); platforms.clear(); infos.clear()
+        frozenForecasts.clear()
         coverage = null
     }
 
     /** Verarbeitet eine erfolgreiche Abfrage und liefert die damit abgeschlossenen Fahrten. */
-    fun ingest(boards: List<LineBoard>, trafficInfos: List<TrafficInfo>, now: Long): List<TripRecord> {
+    @Synchronized fun ingest(boards: List<LineBoard>, trafficInfos: List<TrafficInfo>, now: Long): List<TripRecord> {
         val before = coverage
         // Uhr springt zurück (z. B. Zeitkorrektur) oder Lücke: neuer Zeitraum
         val continuous = before != null && now >= before.to && now - before.to <= MAX_GAP_MS
         coverage = Coverage(if (continuous) before!!.from else now, now)
-        if (!continuous) missingCheckedTo = now
+        if (!continuous) {
+            platforms.values.forEach { state ->
+                state.continuousFrom = now
+                state.checkedTo = now
+            }
+        }
 
         trafficInfos.forEach { ti ->
             val id = "${ti.id}|${ti.reason}|${ti.location}|${ti.title}|${ti.description}"
@@ -172,11 +184,25 @@ class TripTracker(
         val frozen = frozenForecasts.find(boards, now)
         for (b in boards) {
             val platform = Platform(b.rbl, b.line)
-            names[platform] = b.stopTitle to b.towards
+            val state = platforms[platform]
+            if (state == null) {
+                platforms[platform] = PlatformState(b.stopTitle, b.towards, now, now, now)
+            } else {
+                if (now < state.lastBoard || now - state.lastBoard > MAX_GAP_MS) {
+                    state.continuousFrom = now
+                    state.checkedTo = now
+                }
+                state.stop = b.stopTitle
+                state.towards = b.towards
+                state.lastBoard = now
+            }
+            val firstActive = b.departures.firstOrNull { Triple(b.rbl, b.line, it.planned) !in frozen }
             for (d in b.departures) {
                 seen.getOrPut(platform) { HashSet() } += d.planned
+                val isFrozen = Triple(b.rbl, b.line, d.planned) in frozen
+                val isFirstActive = d === firstActive
                 val o = open.getOrPut(platform to d.planned) {
-                    Open(d.planned, platform, b.stopTitle, d.towards, d.time, d.realtime, now, b.trafficJam)
+                    Open(d.planned, platform, b.stopTitle, d.towards, d.time, d.realtime, now, b.trafficJam && isFirstActive)
                 }
                 o.stop = b.stopTitle
                 o.towards = d.towards
@@ -184,14 +210,15 @@ class TripTracker(
                 // Planzeit zurück (an echten Daten gesehen, 24.12.2026). Dann zählt die Prognose davor.
                 val real = o.real
                 val leftEarly = !d.realtime && real != null && real < d.planned &&
-                    now >= real - DEPARTED_MS && (o.leftEarly || now - o.realSeen <= MAX_GAP_MS)
+                    now >= o.realSeen && now >= real - DEPARTED_MS &&
+                    (o.leftEarly || now - o.realSeen <= MAX_GAP_MS)
                 o.leftEarly = leftEarly
                 if (d.realtime) { o.real = d.time; o.realSeen = now }
                 o.forecast = if (leftEarly) real!! else d.time
                 o.realtime = d.realtime || leftEarly
-                o.frozen = Triple(b.rbl, b.line, d.planned) in frozen
+                o.frozen = isFrozen
                 o.lastSeen = now
-                o.jam = o.jam || (b.trafficJam && d === b.departures.first())
+                o.jam = o.jam || (b.trafficJam && isFirstActive)
                 o.firstMissing = null
             }
         }
@@ -201,17 +228,23 @@ class TripTracker(
         while (it.hasNext()) {
             val o = it.next()
             if (o.lastSeen == now) continue
+            if (now < o.lastSeen) { it.remove(); continue }
             val firstMissing = o.firstMissing ?: now.also { t -> o.firstMissing = t }
+            if (now < firstMissing) { o.firstMissing = now; continue }
             if (now - firstMissing < GONE_MS) continue
             it.remove()
             // Während der Lücke könnte alles passiert sein: nichts behaupten
-            if (firstMissing - o.lastSeen > MAX_GAP_MS) continue
+            if (firstMissing - o.lastSeen < 0L || firstMissing - o.lastSeen > MAX_GAP_MS) continue
             done += record(o)
         }
         done += missing(now)
 
-        seen.values.forEach { s -> s.removeAll { p -> p < now - KEEP_MS } }
-        infos.values.removeAll { i -> i.lastSeen < now - KEEP_MS }
+        platforms.values.removeAll { it.lastBoard < now - KEEP_MS || now < it.lastBoard }
+        seen.entries.removeAll { (platform, s) ->
+            s.removeAll { p -> p < now - KEEP_MS }
+            platform !in platforms || s.isEmpty()
+        }
+        infos.values.removeAll { i -> i.lastSeen < now - KEEP_MS || now < i.lastSeen }
         return done
     }
 
@@ -234,26 +267,59 @@ class TripTracker(
      */
     private fun missing(now: Long): List<TripRecord> {
         val cov = coverage ?: return emptyList()
-        val from = maxOf(missingCheckedTo, cov.from + MISSING_BEFORE_MS)
         val to = now - MISSING_AFTER_MS
-        if (to - from < 60_000L) return emptyList()
-        missingCheckedTo = to
+        val maxMatchMs = (MATCH_MINUTES + 1) * 60_000L
         val out = ArrayList<TripRecord>()
-        for ((platform, name) in names) {
-            // Plan des Tages von [to], nicht von [now]: Kurz nach Mitternacht fehlten sonst die letzten Fahrten davor
-            val plan = (timetable(platform.rbl, platform.line, to) ?: continue)
-                .map { timeAt(to, it) }.sorted()
-            val live = seen[platform].orEmpty()
-            for (p in plan) {
-                if (p <= from || p > to) continue
-                // Jede Live-Fahrt zählt nur für die Planabfahrt, der sie am nächsten liegt
-                val found = live.any { l ->
-                    abs(l - p) < (MATCH_MINUTES + 1) * 60_000L && plan.none { q -> abs(l - q) < abs(l - p) }
+        for ((platform, state) in platforms) {
+            if (now < state.lastBoard || now - state.lastBoard > MAX_GAP_MS) continue
+            val from = maxOf(state.checkedTo, maxOf(cov.from, state.continuousFrom) + MISSING_BEFORE_MS)
+            if (to - from < 60_000L) continue
+
+            // Bei Mitternachts-Übergang jedes Tagessegment gegen seinen eigenen Fahrplan prüfen
+            val segments = ArrayList<Triple<Long, Long, IntArray>>()
+            var segFrom = from
+            var checkedTo = from
+            var broke = false
+            while (segFrom < to) {
+                val nextMidnight = timeAt(segFrom, 24 * 60)
+                val segTo = minOf(to, nextMidnight)
+                val mins = timetable(platform.rbl, platform.line, segFrom)
+                if (mins == null) { broke = true; break }
+                segments += Triple(segFrom, segTo, mins)
+                checkedTo = segTo
+                segFrom = nextMidnight
+            }
+            if (segments.isEmpty()) continue
+            state.checkedTo = checkedTo
+
+            val plan = segments.flatMap { (segFrom, _, mins) -> mins.map { timeAt(segFrom, it) } }
+                .distinct().sorted()
+            val matchPlan = if (!broke && segFrom - checkedTo <= maxMatchMs) {
+                val nextMins = timetable(platform.rbl, platform.line, segFrom)
+                if (nextMins != null) {
+                    (plan + nextMins.map { timeAt(segFrom, it) }.filter { it >= segFrom && it - segFrom <= 2 * maxMatchMs })
+                        .distinct().sorted()
+                } else {
+                    plan
                 }
-                if (!found) out += TripRecord(
-                    p, platform.line, platform.rbl, name.first, name.second, TripStatus.NOT_LIVE,
-                    reasons = reasons(platform, p, p),
-                )
+            } else {
+                plan
+            }
+            val live = seen[platform].orEmpty()
+            // Jede Live-Fahrt zählt deterministisch nur für genau eine nächste Planabfahrt (Gleichstand → frühere)
+            val matched = HashSet<Long>()
+            for (l in live) {
+                val best = matchPlan.minByOrNull { abs(l - it) } ?: continue
+                if (abs(l - best) < maxMatchMs) matched += best
+            }
+            for ((segFrom, segTo, _) in segments) {
+                for (p in plan) {
+                    if (p <= segFrom || p > segTo) continue
+                    if (p !in matched) out += TripRecord(
+                        p, platform.line, platform.rbl, state.stop, state.towards, TripStatus.NOT_LIVE,
+                        reasons = reasons(platform, p, p),
+                    )
+                }
             }
         }
         return out
@@ -266,7 +332,7 @@ class TripTracker(
         }.map { it.info }).map { ti -> ti.reasonText + (ti.created?.let { ", veröffentlicht " + clock(it, from) } ?: "") }.distinct()
 
     /** Alle beobachteten Störungsmeldungen je Linie in [lines], auch ohne verspätete Fahrt. */
-    fun notices(lines: Set<String>): List<LineNotice> = infos.values.flatMap { i ->
+    @Synchronized fun notices(lines: Set<String>): List<LineNotice> = infos.values.flatMap { i ->
         val ti = i.info
         lines.filter { ti.concerns(it) }.map { line ->
             // Kurztexte haben keinen eigenen Grund und je Anzeige eine andere Kennung

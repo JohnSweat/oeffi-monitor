@@ -6,7 +6,9 @@
     <color name="fuge">#37332A</color>
     <color name="kalk">#EAE2CF</color>
     <color name="stein">#9A917D</color>
+    <color name="verblasst">#5C564A</color>
     <color name="moos">#A6B77D</color>
     <color name="ocker">#D4A04C</color>
+    <color name="ockerGrund">#3A3020</color>
     <color name="ziegel">#8F4636</color>
 </resources>

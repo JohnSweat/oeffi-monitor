@@ -42,7 +42,7 @@ data class TabletStatus(
         }
         if (!deviceOwner) add("Kiosk-Modus fehlt, Updates brauchen eine Bestätigung am Tablet")
         TripUpload.expiryWarning(tokenExpires, now)?.let { add(it) }
-        if (crash != null && now - crashAt < DAY_MS) add("Absturz um ${TripTracker.clock(crashAt, now)}: $crash")
+        if (crash != null && now - crashAt in 0 until DAY_MS) add("Absturz um ${TripTracker.clock(crashAt, now)}: $crash")
         if (abs(clockOffset) > CLOCK_WRONG_MS) add("Uhr des Tablets geht ${abs(clockOffset) / 1000} s falsch (die Anzeige gleicht es aus)")
     }
 
@@ -55,7 +55,7 @@ data class TabletStatus(
         if (problems.isNotEmpty()) append("\n")
         append("Das Tablet schreibt diese Seite stündlich. Ist der Stand älter als 2 Stunden, ist es aus, ohne WLAN oder die App läuft nicht.\n\n")
         append("| Was | Wert |\n|---|---|\n")
-        fun row(k: String, v: String) = append("| $k | ${flat(v).replace("|", "\\|")} |\n")
+        fun row(k: String, v: String) = append("| $k | ${flat(v).replace("\\", "\\\\").replace("|", "\\|")} |\n")
         row("Version", "$version, Android $android")
         row("Update", update)
         row("Kiosk-Modus", if (deviceOwner) "eingerichtet, ${if (kioskPaused) "pausiert" else "aktiv"}, Updates ohne Rückfrage" else "nicht eingerichtet")
@@ -74,11 +74,38 @@ data class TabletStatus(
         private const val CLOCK_WRONG_MS = 2 * 60_000L
         private const val DAY_MS = 24 * 60 * 60_000L
 
+        data class LiveState(
+            val lastLive: Long? = null,
+            val clockOffset: Long = 0L,
+            val liveError: String? = null,
+        )
+
         /** Beim ersten Zugriff gesetzt, also beim Start der App. */
         private val started = System.currentTimeMillis()
-        @Volatile var lastLive: Long? = null
-        @Volatile var liveError: String? = null
-        @Volatile var clockOffset: Long = 0L
+        private val liveLock = Any()
+        @Volatile private var liveState = LiveState()
+
+        fun recordLive(at: Long, offset: Long) {
+            synchronized(liveLock) {
+                liveState = LiveState(lastLive = at, clockOffset = offset, liveError = null)
+            }
+        }
+
+        fun recordLiveError(err: String?) {
+            synchronized(liveLock) {
+                liveState = liveState.copy(liveError = err)
+            }
+        }
+
+        var lastLive: Long?
+            get() = liveState.lastLive
+            set(v) { synchronized(liveLock) { liveState = liveState.copy(lastLive = v) } }
+        var liveError: String?
+            get() = liveState.liveError
+            set(v) { synchronized(liveLock) { liveState = liveState.copy(liveError = v) } }
+        var clockOffset: Long
+            get() = liveState.clockOffset
+            set(v) { synchronized(liveLock) { liveState = liveState.copy(clockOffset = v) } }
 
         private fun format(pattern: String, t: Long) =
             SimpleDateFormat(pattern, Locale.GERMAN).apply { timeZone = TimeZone.getTimeZone("Europe/Vienna") }.format(t)
@@ -91,17 +118,23 @@ data class TabletStatus(
             val battery = if (b == null) "unbekannt" else {
                 val pct = b.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / b.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
                 val power = if (b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0) "am Strom" else "ohne Strom"
-                "$pct %, $power, ${b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10} °C"
+                val tempTenths = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+                val tempC = if (tempTenths >= 0) (tempTenths + 5) / 10 else (tempTenths - 5) / 10
+                "$pct %, $power, $tempC °C"
             }
+            val version = try {
+                c.packageManager.getPackageInfo(c.packageName, 0).versionName ?: "?"
+            } catch (_: Exception) { "?" }
+            val live = liveState
             return TabletStatus(
-                version = c.packageManager.getPackageInfo(c.packageName, 0).versionName ?: "?",
+                version = version,
                 android = Build.VERSION.RELEASE,
                 deviceOwner = dpm.isDeviceOwnerApp(c.packageName),
                 kioskPaused = Settings(c).kioskPaused,
-                startedAt = started, lastLive = lastLive, liveError = liveError,
-                timetable = Timetable.status, update = Updater.status(c), battery = battery,
+                startedAt = started, lastLive = live.lastLive, liveError = live.liveError,
+                timetable = Timetable.status, update = Updater.peekStatus(c), battery = battery,
                 freeMb = c.filesDir.usableSpace / (1024 * 1024),
-                clockOffset = clockOffset, tokenExpires = tokenExpires,
+                clockOffset = live.clockOffset, tokenExpires = tokenExpires,
                 crash = crash.getString("msg", null), crashAt = crash.getLong("at", 0L),
             )
         }

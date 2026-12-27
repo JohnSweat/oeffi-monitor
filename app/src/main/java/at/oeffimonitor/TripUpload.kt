@@ -3,8 +3,11 @@ package at.oeffimonitor
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.text.ParseException
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -25,21 +28,61 @@ class TripUpload(
     private val http: (method: String, path: String, accept: String, body: String?) -> HttpReply,
     private val base64: (ByteArray) -> String = { Base64.encodeToString(it, Base64.NO_WRAP) },
 ) {
+    init {
+        require(REPO_NAME.matches(repo)) { "Ungültiges Repo: $repo" }
+    }
+
     companion object {
         private const val API = "https://api.github.com"
         private const val JSON = "application/vnd.github+json"
         private const val RAW = "application/vnd.github.raw+json"
+        private const val MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+        private val MONTH_NAME = Regex("\\d{4}-\\d{2}")
         private val MONTH_PAGE = Regex("(\\d{4}-\\d{2})\\.md")
-        val REPO_NAME = Regex("[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
+        val REPO_NAME = Regex("[A-Za-z0-9-]+/(?!\\.{1,2}$)[A-Za-z0-9._-]+")
 
-        /** GitHub schreibt „2027-03-01 12:00:00 UTC“ oder „… +0100“. */
-        fun parseExpiry(s: String?): Long? =
-            if (s == null) null else try { SimpleDateFormat("yyyy-MM-dd HH:mm:ss z", Locale.US).parse(s)?.time } catch (_: ParseException) { null }
+        private fun encSegment(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+        private fun encPath(path: String): String = path.split('/').joinToString("/") { encSegment(it) }
+
+        private fun readLimited(stream: InputStream, limit: Int): String {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                if (out.size() + n > limit) throw UploadException("Antwort von GitHub zu groß")
+                out.write(buf, 0, n)
+            }
+            return out.toString("UTF-8")
+        }
+
+        /** GitHub schreibt „2027-03-01 12:00:00 UTC“, „… +0100“, „… +01:00“ oder ISO 8601. */
+        fun parseExpiry(s: String?): Long? {
+            val trimmed = s?.trim()
+            if (trimmed.isNullOrEmpty()) return null
+            val patterns = listOf(
+                "yyyy-MM-dd HH:mm:ss z",
+                "yyyy-MM-dd HH:mm:ss XXX",
+                "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+                "yyyy-MM-dd'T'HH:mm:ssXXX",
+            )
+            for (p in patterns) {
+                try {
+                    val d = SimpleDateFormat(p, Locale.US).parse(trimmed)
+                    if (d != null) return d.time
+                } catch (_: ParseException) {
+                }
+            }
+            return null
+        }
 
         /** Zwei Wochen vor dem Ablauf warnen: Einen neuen Schlüssel kann man nur am Tablet eintragen. */
-        fun expiryWarning(expires: Long, now: Long): String? =
-            if (expires <= 0L || expires - now > 14 * 24 * 60 * 60_000L) null
-            else "Protokoll-Schlüssel läuft am ${SimpleDateFormat("dd.MM.", Locale.GERMAN).apply { timeZone = TimeZone.getTimeZone("Europe/Vienna") }.format(expires)} ab"
+        fun expiryWarning(expires: Long, now: Long): String? {
+            if (expires <= 0L || expires - now > 14 * 24 * 60 * 60_000L) return null
+            val date = SimpleDateFormat("dd.MM.", Locale.GERMAN).apply { timeZone = TimeZone.getTimeZone("Europe/Vienna") }.format(expires)
+            return if (expires <= now) "Protokoll-Schlüssel ist am $date abgelaufen"
+            else "Protokoll-Schlüssel läuft am $date ab"
+        }
 
         fun connection(token: String): (String, String, String, String?) -> HttpReply = { method, path, accept, body ->
             val conn = (URL(API + path).openConnection() as HttpURLConnection).apply {
@@ -60,9 +103,12 @@ class TripUpload(
                     conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
                 }
                 val code = conn.responseCode
-                val stream = if (code >= 400) conn.errorStream else conn.inputStream
-                HttpReply(code, stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty(),
-                    conn.getHeaderField("github-authentication-token-expiration"))
+                val text = if (code >= 400) {
+                    conn.errorStream?.use { readLimited(it, MAX_RESPONSE_BYTES) }.orEmpty()
+                } else {
+                    conn.inputStream.use { readLimited(it, MAX_RESPONSE_BYTES) }
+                }
+                HttpReply(code, text, conn.getHeaderField("github-authentication-token-expiration"))
             }
         }
     }
@@ -89,7 +135,7 @@ class TripUpload(
      * @param status liefert die Seite über den Zustand des Tablets, sobald [tokenExpires] bekannt ist
      */
     fun upload(store: TripStore, now: Long, status: (() -> String)? = null): Int {
-        val months = store.dirtyMonths()
+        val months = store.dirtyMonths().filter { MONTH_NAME.matches(it) }
         if (months.isEmpty() && status == null) return 0
         val reply = http("GET", "/repos/$repo", JSON, null)
         if (reply.code !in 200..299) fail("Repo lesen", reply)
@@ -115,9 +161,9 @@ class TripUpload(
 
     /** Null, wenn der Branch inzwischen weitergewandert ist. */
     private fun commit(store: TripStore, months: List<String>, branch: String, now: Long, status: String?): Map<String, MonthData>? {
-        val head = head(branch, now)
-        val baseTree = json("GET", "/git/commits/$head", "Commit lesen").getJSONObject("tree").getString("sha")
-        val root = json("GET", "/git/trees/$baseTree", "Dateiliste lesen").getJSONArray("tree")
+        val head = head(branch)
+        val baseTree = json("GET", "/git/commits/${encSegment(head)}", "Commit lesen").getJSONObject("tree").getString("sha")
+        val root = json("GET", "/git/trees/${encSegment(baseTree)}", "Dateiliste lesen").getJSONArray("tree")
         val pages = (0 until root.length()).mapNotNull { MONTH_PAGE.matchEntire(root.getJSONObject(it).optString("path"))?.groupValues?.get(1) }
 
         val files = JSONArray()
@@ -133,9 +179,10 @@ class TripUpload(
         }
         if (status != null) file("tablet.md", status)
         if (months.isNotEmpty()) {
-            // Die Statistik reicht über den Monat hinaus. Was am Tablet fehlt (nach einem Zurücksetzen), kommt aus dem Repo.
+            // Die Statistik reicht über den Monat hinaus. Remote und lokal zusammenführen, damit weder
+            // Korrekturen im Repo noch lokale Einträge verloren gehen.
             val stats = TripStats.months(now).filter { it in months || it in pages }
-                .map { m -> merged[m] ?: if (store.has(m)) store.read(m) else remoteMonth(m, head) }
+                .map { m -> merged[m] ?: remoteMonth(m, head).let { remote -> if (store.has(m)) remote.merge(store.read(m)) else remote } }
                 .fold(MonthData(emptyList(), emptyList())) { a, b -> a.merge(b) }
             file("statistik.md", TripStats.page(stats, now))
             file("README.md", TripReport.readme((pages + months).distinct()))
@@ -146,8 +193,19 @@ class TripUpload(
             .put("message", "Protokoll ergänzt")
             .put("tree", tree)
             .put("parents", JSONArray().put(head))).getString("sha")
-        val r = http("PATCH", "/repos/$repo/git/refs/heads/$branch", JSON, JSONObject().put("sha", commit).put("force", false).toString())
-        if (r.code == 409 || r.code == 422) return null
+        val r = http("PATCH", "/repos/$repo/git/refs/heads/${encPath(branch)}", JSON, JSONObject().put("sha", commit).put("force", false).toString())
+        if (r.code == 409) return null
+        if (r.code == 422) {
+            if (r.body.contains("fast forward", ignoreCase = true)) return null
+            val current = try {
+                val ref = http("GET", "/repos/$repo/git/ref/heads/${encPath(branch)}", JSON, null)
+                if (ref.code in 200..299) JSONObject(ref.body).getJSONObject("object").getString("sha") else null
+            } catch (_: Exception) {
+                null
+            }
+            if (current != null && current != head) return null
+            fail("Branch aktualisieren", r)
+        }
         if (r.code !in 200..299) fail("Branch aktualisieren", r)
         return merged
     }
@@ -158,8 +216,8 @@ class TripUpload(
         TripCsv.parseNotices(remote("daten/stoerungen-$m.csv", ref)),
     )
 
-    private fun head(branch: String, now: Long): String {
-        val r = http("GET", "/repos/$repo/git/ref/heads/$branch", JSON, null)
+    private fun head(branch: String): String {
+        val r = http("GET", "/repos/$repo/git/ref/heads/${encPath(branch)}", JSON, null)
         if (r.code in 200..299) return JSONObject(r.body).getJSONObject("object").getString("sha")
         // Ganz leeres Repo (ohne README angelegt): ersten Commit erzeugen
         if (r.code != 409 && r.code != 404) fail("Branch lesen", r)
@@ -170,7 +228,7 @@ class TripUpload(
     }
 
     private fun remote(path: String, ref: String): String {
-        val r = http("GET", "/repos/$repo/contents/$path?ref=$ref", RAW, null)
+        val r = http("GET", "/repos/$repo/contents/${encPath(path)}?ref=${encSegment(ref)}", RAW, null)
         if (r.code == 404) return ""
         // Ohne den bisherigen Stand nicht weitermachen, sonst gingen Einträge verloren
         if (r.code !in 200..299) fail("bisheriges Protokoll lesen", r)

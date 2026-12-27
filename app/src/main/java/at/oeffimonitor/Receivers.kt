@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 
 /**
  * Wird für den Kiosk-Modus gebraucht. Einrichtung per ADB:
@@ -19,12 +20,14 @@ class AdminReceiver : DeviceAdminReceiver() {
 /** Startet den Monitor nach einem Neustart des Tablets bzw. nach einem App-Update. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         // Zuerst: Klappt der Start gleich darunter nicht, holt der Wächter ihn nach
         Watchdog.schedule(context)
         // Von selbst gestartet bleibt der Bildschirm dunkel. Ausnahme: Das Update wurde gerade
         // am Tablet angestoßen, dann steht jemand davor und will das Ergebnis sehen.
         var standby = true
-        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+        if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
             // Neue Version: Absturz-Zähler zurücksetzen, damit sie nicht im Sicherheitsmodus startet
             context.getSharedPreferences("crash", Context.MODE_PRIVATE).edit().putInt("count", 0).commit()
             // Update hat geklappt: alten Zwischenstand („wartet auf Bestätigung“) ersetzen
@@ -36,6 +39,10 @@ class BootReceiver : BroadcastReceiver() {
         val start = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .putExtra(MainActivity.EXTRA_STANDBY, standby)
-        context.startActivity(start)
+        try {
+            context.startActivity(start)
+        } catch (e: Exception) {
+            Log.w("BootReceiver", "Activity-Start fehlgeschlagen", e)
+        }
     }
 }

@@ -16,7 +16,7 @@ class EarlyDepartures {
 
     /** @param now Zeit nach der Uhr der Wiener Linien */
     fun apply(boards: List<LineBoard>, now: Long): List<LineBoard> {
-        seen.keys.removeAll { it.third < now - 60 * 60_000L }
+        seen.entries.removeAll { (key, s) -> key.third < now - 60 * 60_000L || now < s.at }
         return boards.map { b -> b.copy(departures = b.departures.filterNot { left(b, it, now) }) }
     }
 
@@ -27,7 +27,7 @@ class EarlyDepartures {
             return false
         }
         val s = seen[key] ?: return false
-        if (s.real < d.planned && now >= s.real - BEFORE_MS && now - s.at <= TripTracker.MAX_GAP_MS) s.left = true
+        if (s.real < d.planned && now >= s.real - BEFORE_MS && now - s.at in 0L..TripTracker.MAX_GAP_MS) s.left = true
         return s.left
     }
 }

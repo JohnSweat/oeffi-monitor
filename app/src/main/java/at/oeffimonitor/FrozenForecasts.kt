@@ -10,18 +10,22 @@ import kotlin.math.abs
  * geortet wird, ändert sich die Prognose laufend. Eine echte große Verspätung bleibt daher zu sehen.
  */
 class FrozenForecasts {
-    private companion object {
+    companion object {
         /** Darunter bleibt jede Fahrt: Auch echte Prognosen stehen manchmal eine Weile still. */
         const val LATE_MS = 20 * 60_000L
-        const val MOVED_MS = 5_000L
+        private const val MOVED_MS = 5_000L
         /** Springt die Prognose zwischen zwei Abfragen weiter, ist das kein fahrender Bus. */
-        const val JUMP_MS = 10 * 60_000L
+        private const val JUMP_MS = 10 * 60_000L
         /** So lange gilt eine Prognose nach ihrer letzten Änderung als lebendig. */
-        const val ALIVE_MS = 5 * 60_000L
+        private const val ALIVE_MS = 5 * 60_000L
     }
 
     private class Seen(val late: Long, val at: Long, val movedAt: Long?)
     private val seen = HashMap<Triple<Int, String, Long>, Seen>()
+
+    fun clear() {
+        seen.clear()
+    }
 
     /** Boards ohne die eingefrorenen Fahrten. [now] nach der Uhr der Wiener Linien. */
     fun apply(boards: List<LineBoard>, now: Long): List<LineBoard> {
@@ -31,7 +35,7 @@ class FrozenForecasts {
 
     /** Eingefrorene Fahrten als Haltepunkt, Linie und Planzeit. Jede Abfrage genau einmal übergeben. */
     fun find(boards: List<LineBoard>, now: Long): Set<Triple<Int, String, Long>> {
-        seen.values.removeAll { now - it.at > TripTracker.MAX_GAP_MS }
+        seen.values.removeAll { now - it.at < 0L || now - it.at > TripTracker.MAX_GAP_MS }
         return boards.flatMap { b -> b.departures.filter { frozen(b, it, now) }.map { Triple(b.rbl, b.line, it.planned) } }.toSet()
     }
 
@@ -48,6 +52,7 @@ class FrozenForecasts {
             else -> Seen(old.late, now, old.movedAt)
         }
         seen[key] = s
-        return late >= LATE_MS && (s.movedAt == null || now - s.movedAt > ALIVE_MS)
+        val alive = s.movedAt != null && now >= s.movedAt && now - s.movedAt <= ALIVE_MS
+        return late >= LATE_MS && !alive
     }
 }

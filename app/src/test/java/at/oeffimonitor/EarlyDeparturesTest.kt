@@ -41,4 +41,11 @@ class EarlyDeparturesTest {
         shown(planned - 20 * sec, dep(planned, planned + 120 * sec))
         assertEquals(listOf(planned), shown(planned, dep(planned)))
     }
+
+    @Test fun uhrRueckwaertssprungVerwirftAltenZustand() {
+        val real = planned - 60 * sec
+        shown(real - 10 * sec, dep(planned, real))
+        // Uhr springt zurück: gespeicherter Zustand darf den Bus nicht ausblenden
+        assertEquals(listOf(planned), shown(real - 30 * sec, dep(planned)))
+    }
 }
