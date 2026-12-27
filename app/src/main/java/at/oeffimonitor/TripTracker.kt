@@ -14,6 +14,8 @@ enum class TripStatus(val key: String) {
     PLAN_ONLY("nur_planzeit"),
     /** Vor der gemeldeten Abfahrt aus den Live-Daten verschwunden, Ursache unbekannt. */
     VANISHED("verschwunden"),
+    /** Zuletzt mit großer, eingefrorener Verspätung gemeldet (siehe [FrozenForecasts]): Ob und wann der Bus fuhr, ist unbekannt. */
+    FROZEN("eingefroren"),
     /** Steht im Fahrplan, kam aber nie in den Live-Daten vor. Kein Beleg für einen Ausfall. */
     NOT_LIVE("nicht_in_live_daten");
 
@@ -116,6 +118,7 @@ class TripTracker(
         var lastSeen: Long, var jam: Boolean, var firstMissing: Long? = null,
         /** Letzte eigene Prognose und wann sie gemeldet wurde. */
         var real: Long? = null, var realSeen: Long = 0L, var leftEarly: Boolean = false,
+        var frozen: Boolean = false,
     )
 
     private class Info(var info: TrafficInfo, val firstSeen: Long, var lastSeen: Long) {
@@ -123,6 +126,7 @@ class TripTracker(
         var start: Long = info.start ?: firstSeen
     }
 
+    private val frozenForecasts = FrozenForecasts()
     private val open = LinkedHashMap<Pair<Platform, Long>, Open>()
     /** Alle zuletzt gesehenen Planzeiten je Tafel, um fehlende Fahrten zu erkennen. */
     private val seen = HashMap<Platform, HashSet<Long>>()
@@ -165,6 +169,7 @@ class TripTracker(
             }
         }
 
+        val frozen = frozenForecasts.find(boards, now)
         for (b in boards) {
             val platform = Platform(b.rbl, b.line)
             names[platform] = b.stopTitle to b.towards
@@ -184,6 +189,7 @@ class TripTracker(
                 if (d.realtime) { o.real = d.time; o.realSeen = now }
                 o.forecast = if (leftEarly) real!! else d.time
                 o.realtime = d.realtime || leftEarly
+                o.frozen = Triple(b.rbl, b.line, d.planned) in frozen
                 o.lastSeen = now
                 o.jam = o.jam || (b.trafficJam && d === b.departures.first())
                 o.firstMissing = null
@@ -211,6 +217,7 @@ class TripTracker(
 
     private fun record(o: Open): TripRecord {
         val status = when {
+            o.frozen -> TripStatus.FROZEN
             o.forecast - o.lastSeen > DEPARTED_MS -> TripStatus.VANISHED
             o.realtime -> TripStatus.FORECAST
             else -> TripStatus.PLAN_ONLY

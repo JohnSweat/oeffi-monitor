@@ -3,7 +3,7 @@ package at.oeffimonitor
 import kotlin.math.abs
 
 /**
- * Nimmt Fahrten von der Tafel, deren große Verspätung eingefroren ist. Die Wiener Linien melden
+ * Erkennt Fahrten, deren große Verspätung eingefroren ist, für Tafel und Protokoll. Die Wiener Linien melden
  * manchmal eine alte Fahrt eine halbe Stunde und mehr später noch einmal. Ihre Zeit ist dann nur
  * die Planzeit plus eine feste Verschiebung, an jeder Haltestelle und bei jeder Abfrage auf die
  * Sekunde gleich (am 26.12.2026 an mehreren Buslinien gesehen). Bei einem Bus, der wirklich
@@ -23,10 +23,16 @@ class FrozenForecasts {
     private class Seen(val late: Long, val at: Long, val movedAt: Long?)
     private val seen = HashMap<Triple<Int, String, Long>, Seen>()
 
-    /** @param now Zeit nach der Uhr der Wiener Linien */
+    /** Boards ohne die eingefrorenen Fahrten. [now] nach der Uhr der Wiener Linien. */
     fun apply(boards: List<LineBoard>, now: Long): List<LineBoard> {
+        val frozen = find(boards, now)
+        return boards.map { b -> b.copy(departures = b.departures.filterNot { Triple(b.rbl, b.line, it.planned) in frozen }) }
+    }
+
+    /** Eingefrorene Fahrten als Haltepunkt, Linie und Planzeit. Jede Abfrage genau einmal übergeben. */
+    fun find(boards: List<LineBoard>, now: Long): Set<Triple<Int, String, Long>> {
         seen.values.removeAll { now - it.at > TripTracker.MAX_GAP_MS }
-        return boards.map { b -> b.copy(departures = b.departures.filterNot { frozen(b, it, now) }) }
+        return boards.flatMap { b -> b.departures.filter { frozen(b, it, now) }.map { Triple(b.rbl, b.line, it.planned) } }.toSet()
     }
 
     private fun frozen(b: LineBoard, d: Departure, now: Long): Boolean {
