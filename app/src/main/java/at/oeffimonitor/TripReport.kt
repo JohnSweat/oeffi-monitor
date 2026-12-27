@@ -93,7 +93,7 @@ object TripReport {
                 append("- ${hm(t.planned)}, Linie ${t.line}, ${t.stop} Richtung ${t.towards}: ")
                 append(
                     if (t.status == TripStatus.NOT_LIVE) "steht im Fahrplan, kam in den Live-Daten nicht vor."
-                    else if (t.status == TripStatus.FROZEN) "zuletzt mit Abfahrt ${hm(t.forecast!!)} gemeldet, aber die Prognose bewegte sich nicht."
+                    else if (t.status == TripStatus.FROZEN) "zuletzt mit Abfahrt ${hm(t.forecast!!)} gemeldet, aber die Verspätung wurde nie kleiner."
                     else "zuletzt um ${hm(t.lastSeen!!)} mit Abfahrt ${hm(t.forecast!!)} gemeldet, danach nicht mehr in den Live-Daten."
                 )
                 append(" Gemeldet zur selben Zeit: ${reason(t)}.\n")
@@ -126,7 +126,7 @@ object TripReport {
   fuhr, ist unbekannt.
 - **Ungeklärt:** Die Fahrt steht im Fahrplan, fehlte aber in den Live-Daten, oder sie verschwand dort vor der
   Abfahrt. Das kann ein Ausfall sein, aber auch eine Abweichung in den Daten. Dazu zählen auch Verspätungen ab
-  20 Minuten, bei denen sich die Prognose nicht bewegte: Dahinter steht vermutlich kein georteter Bus.
+  20 Minuten, die nie kleiner wurden: Bei einem fahrenden Bus sinkt die Verspätung alle paar Minuten ein wenig.
 - **Typisch** (Statistik): der Median, also die mittlere Abweichung, wenn man alle Fahrten der Größe nach ordnet.
 - **Regelmäßig** (Statistik): mindestens ${TripStats.MIN_TRIPS} beobachtete Fahrten, davon mehr als die Hälfte betroffen. Als zu spät
   zählen ab $LATE_MINUTES Minuten, als zu früh ab ${TripStats.EARLY_MINUTES} Minute. Gesetzliche Feiertage zählen nicht zum Wochentag.
