@@ -49,11 +49,32 @@ echo.
 echo Haltestellen: RBL-Nummern eingeben, mit Komma getrennt (z. B. 1234,5678).
 echo Leer lassen, wenn sie schon eingestellt sind oder spaeter am Tablet
 echo (lange auf die Uhrzeit druecken).
+echo Schon eingestellte Haltestellen lassen sich nur am Tablet aendern.
 set "RBLS="
 set /p RBLS=RBL-Nummern: 
-if defined RBLS set "RBLS=%RBLS: =%"
-rem Strichpunkt wuerde die Shell am Tablet als Befehlstrenner lesen: durch Komma ersetzen
-if defined RBLS set "RBLS=%RBLS:;=,%"
+if defined RBLS (
+  setlocal EnableDelayedExpansion
+  set "RBLS=!RBLS: =!"
+  set "RBLS=!RBLS:;=,!"
+  if "!RBLS!"=="" (
+    endlocal & set "RBLS="
+  ) else (
+    set "RBLS_CHECK=!RBLS!"
+    for %%D in (0 1 2 3 4 5 6 7 8 9 ,) do set "RBLS_CHECK=!RBLS_CHECK:%%D=!"
+    set "RBLS_DIG=!RBLS:,=!"
+    if defined RBLS_CHECK (
+      echo FEHLER: RBL-Nummern duerfen nur Ziffern und Kommas enthalten.
+      pause
+      exit /b 1
+    )
+    if not defined RBLS_DIG (
+      echo FEHLER: RBL-Nummern duerfen nur Ziffern und Kommas enthalten.
+      pause
+      exit /b 1
+    )
+    for /f "delims=" %%A in ("!RBLS!") do endlocal & set "RBLS=%%A"
+  )
+)
 
 echo Starte App ...
 if defined RBLS (

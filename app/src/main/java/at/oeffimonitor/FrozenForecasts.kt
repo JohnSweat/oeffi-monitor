@@ -11,7 +11,7 @@ package at.oeffimonitor
  * daher zu sehen.
  */
 class FrozenForecasts {
-    private companion object {
+    companion object {
         /** Darunter bleibt jede Fahrt: Auch echte Prognosen sinken manchmal eine Weile nicht. */
         const val LATE_MS = 20 * 60_000L
         const val SANK_MS = 5_000L
@@ -25,6 +25,10 @@ class FrozenForecasts {
     private class Seen(val peak: Long, val at: Long, val sankAt: Long?)
     private val seen = HashMap<Triple<Int, String, Long>, Seen>()
 
+    fun clear() {
+        seen.clear()
+    }
+
     /** Boards ohne die eingefrorenen Fahrten. [now] nach der Uhr der Wiener Linien. */
     fun apply(boards: List<LineBoard>, now: Long): List<LineBoard> {
         val frozen = find(boards, now)
@@ -33,7 +37,7 @@ class FrozenForecasts {
 
     /** Eingefrorene Fahrten als Haltepunkt, Linie und Planzeit. Jede Abfrage genau einmal übergeben. */
     fun find(boards: List<LineBoard>, now: Long): Set<Triple<Int, String, Long>> {
-        seen.values.removeAll { now - it.at > TripTracker.MAX_GAP_MS }
+        seen.values.removeAll { now - it.at < 0L || now - it.at > TripTracker.MAX_GAP_MS }
         return boards.flatMap { b -> b.departures.filter { frozen(b, it, now) }.map { Triple(b.rbl, b.line, it.planned) } }.toSet()
     }
 

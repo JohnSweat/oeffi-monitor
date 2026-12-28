@@ -13,6 +13,8 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Selbst-Update über WLAN: prüft das neueste GitHub-Release und installiert eine neuere
@@ -27,7 +29,14 @@ object Updater {
     private const val PREFS = "updater"
     /** Nach einer fehlgeschlagenen/abgelehnten Version so lange warten, bevor sie erneut versucht wird. */
     private const val RETRY_AFTER_FAILURE_MS = 24 * 60 * 60_000L
+    private const val RECENT_REQUEST_MS = 10 * 60_000L
+    private const val DOWNLOAD_TIMEOUT_MS = 10 * 60_000L
     private const val MAX_APK_BYTES = 50L * 1024 * 1024
+    private const val MAX_API_JSON_BYTES = 2L * 1024 * 1024
+    private const val MAX_REDIRECTS = 5
+
+    private val TAG_REGEX = Regex("^v?\\d+\\.\\d+\\.(\\d+)$")
+    private val updateRunning = AtomicBoolean(false)
 
     /**
      * SHA-256 des Zertifikats, mit dem die CI alle Releases signiert (öffentlich, steht in jeder APK).
@@ -37,17 +46,34 @@ object Updater {
     private const val RELEASE_CERT_SHA256 =
         "545672DB2E06DA9AF284519648259FF45A32B9A3CB2BEDDCCED7047F95FEA2B6"
 
+    private fun signingFlags(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            // Android 9 liest die Signatur einer APK-Datei nur mit dem alten Flag ein, sonst fehlt signingInfo
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        } else {
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNATURES
+        }
+
+    private fun versionCodeOf(info: PackageInfo): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+        } else {
+            @Suppress("DEPRECATION")
+            info.versionCode
+        }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { b -> "%02X".format(b) }
+
     /** true = installierte App ist mit dem Release-Schlüssel signiert, null = unbekannt. */
     fun isReleaseSigned(context: Context): Boolean? = try {
-        @Suppress("DEPRECATION")
-        val info = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
-        @Suppress("DEPRECATION")
-        val sig = info.signatures?.firstOrNull()?.toByteArray()
-        sig?.let {
-            val hex = java.security.MessageDigest.getInstance("SHA-256").digest(it)
-                .joinToString("") { b -> "%02X".format(b) }
-            hex == RELEASE_CERT_SHA256.replace(" ", "")
-        }
+        val info = context.packageManager.getPackageInfo(context.packageName, signingFlags())
+        val sigs = signatures(info) ?: return null
+        val expected = RELEASE_CERT_SHA256.replace(" ", "")
+        sigs.size == 1 && sigs.first() == expected
     } catch (_: Exception) { null }
 
     const val WRONG_KEY_HINT = "Diese Installation ist nicht mit dem Release-Schlüssel signiert " +
@@ -66,15 +92,22 @@ object Updater {
         private set
 
     fun currentVersionCode(context: Context): Int =
-        @Suppress("DEPRECATION")
-        context.packageManager.getPackageInfo(context.packageName, 0).versionCode
+        versionCodeOf(context.packageManager.getPackageInfo(context.packageName, 0))
+
+    /** Extrahiert den Versionscode aus einem strengen Release-Tag (z. B. "v1.0.42" → 42). */
+    fun parseVersionCode(tag: String): Int? =
+        TAG_REGEX.matchEntire(tag.trim())?.groupValues?.get(1)?.toIntOrNull()
 
     /** Version, die bereitliegt, aber eine Bestätigung am Tablet braucht (sonst null). */
     fun pendingTag(context: Context): String? = prefs(context).getString("pending", null)
 
+    /** Liest den letzten Update-Status ohne Nebenwirkungen (kein checkInstallOutcome). */
+    fun peekStatus(context: Context): String =
+        prefs(context).getString("status", null) ?: "noch nicht geprüft"
+
     fun status(context: Context): String {
         checkInstallOutcome(context)
-        return prefs(context).getString("status", null) ?: "noch nicht geprüft"
+        return peekStatus(context)
     }
 
     /** Hinweis, wenn Android eine bestätigte Installation ohne Rückmeldung abbricht. */
@@ -142,10 +175,10 @@ object Updater {
 
     /** Hat in den letzten 10 Minuten jemand am Tablet nach einem Update gesucht? */
     fun recentlyRequested(context: Context): Boolean =
-        System.currentTimeMillis() - prefs(context).getLong("requestedAt", 0L) in 0..10 * 60_000L
+        System.currentTimeMillis() - prefs(context).getLong("requestedAt", 0L) in 0..RECENT_REQUEST_MS
 
     fun setStatus(context: Context, s: String) {
-        val time = java.text.SimpleDateFormat("dd.MM. HH:mm", java.util.Locale.GERMAN)
+        val time = java.text.SimpleDateFormat("dd.MM. HH:mm", Locale.GERMAN)
             .apply { timeZone = java.util.TimeZone.getTimeZone("Europe/Vienna") }
             .format(java.util.Date())
         prefs(context).edit().putString("status", "$time: $s").apply()
@@ -169,17 +202,72 @@ object Updater {
         (context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager)
             .isDeviceOwnerApp(context.packageName)
 
-    private fun open(url: String): HttpURLConnection =
+    private fun open(url: String, followRedirects: Boolean): HttpURLConnection =
         (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 60_000
-            instanceFollowRedirects = true
+            instanceFollowRedirects = followRedirects
             setRequestProperty("User-Agent", "OeffiMonitor-Updater")
         }
 
-    @Suppress("DEPRECATION")
-    private fun signatures(info: PackageInfo?): Set<String>? =
-        info?.signatures?.map { it.toCharsString() }?.toSet()?.takeIf { it.isNotEmpty() }
+    internal fun isAllowedDownloadHost(host: String?): Boolean {
+        if (host.isNullOrBlank()) return false
+        val h = host.lowercase(Locale.ROOT)
+        return h == "github.com" ||
+            h == "objects.githubusercontent.com" ||
+            h == "release-assets.githubusercontent.com"
+    }
+
+    private fun downloadApk(startUrl: String, file: File) {
+        var currentUrl = startUrl
+        val deadline = System.currentTimeMillis() + DOWNLOAD_TIMEOUT_MS
+        for (hop in 0..MAX_REDIRECTS) {
+            val parsed = URL(currentUrl)
+            if (!parsed.protocol.equals("https", ignoreCase = true) || !isAllowedDownloadHost(parsed.host)) {
+                throw UpdateException("Nicht erlaubte Download-Quelle: ${parsed.host}")
+            }
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0L) throw UpdateException("Download-Zeitüberschreitung")
+            val conn = open(currentUrl, followRedirects = false)
+            val redirectTo = Http.use(conn, remaining) {
+                val code = conn.responseCode
+                if (code in 301..303 || code == 307 || code == 308) {
+                    val loc = conn.getHeaderField("Location")
+                    conn.errorStream?.close()
+                    if (loc.isNullOrBlank()) throw UpdateException("Weiterleitung ohne Ziel (HTTP $code)")
+                    return@use URL(parsed, loc).toString()
+                }
+                if (code != 200) {
+                    conn.errorStream?.close()
+                    throw UpdateException("Download fehlgeschlagen (HTTP $code)")
+                }
+                if (!conn.url.protocol.equals("https", ignoreCase = true) || !isAllowedDownloadHost(conn.url.host)) {
+                    throw UpdateException("Nicht erlaubte Download-Quelle: ${conn.url.host}")
+                }
+                conn.inputStream.use { input ->
+                    file.outputStream().use { out ->
+                        Http.copyBounded(input, out, MAX_APK_BYTES)
+                    }
+                }
+                null
+            }
+            if (redirectTo == null) return
+            currentUrl = redirectTo
+        }
+        throw UpdateException("Zu viele Weiterleitungen beim Download")
+    }
+
+    private fun signatures(info: PackageInfo?): Set<String>? {
+        if (info == null) return null
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        }
+        if (sigs.isNullOrEmpty()) return null
+        return sigs.map { sha256Hex(it.toByteArray()) }.toSet().takeIf { it.isNotEmpty() }
+    }
 
     /**
      * Läuft im Hintergrund-Thread.
@@ -187,25 +275,42 @@ object Updater {
      * @param allowPrompt false, wenn Android keinen Bestätigungsdialog zeigen kann (Bildschirm angeheftet)
      */
     fun checkAndInstall(context: Context, interactive: Boolean, allowPrompt: Boolean) {
+        if (!updateRunning.compareAndSet(false, true)) return
         val ctx = context.applicationContext
-        val file = File(ctx.cacheDir, "update.apk")
+        val file = try {
+            File.createTempFile("update-", ".apk", ctx.cacheDir)
+        } catch (e: Exception) {
+            updateRunning.set(false)
+            setStatus(ctx, "Fehler: ${e.javaClass.simpleName} ${e.message ?: ""}".take(160))
+            return
+        }
         lastCheckUpToDate = false
         checkInstallOutcome(ctx)
         try {
-            val conn = open("https://api.github.com/repos/${BuildConfig.UPDATE_REPO}/releases/latest")
+            val conn = open("https://api.github.com/repos/${BuildConfig.UPDATE_REPO}/releases/latest", followRedirects = true)
             conn.setRequestProperty("Accept", "application/vnd.github+json")
             val json = Http.use(conn, 60_000L) {
                 val code = conn.responseCode
-                if (code != 200) throw UpdateException("Prüfung fehlgeschlagen (HTTP $code)")
-                JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                if (code != 200) {
+                    conn.errorStream?.close()
+                    throw UpdateException("Prüfung fehlgeschlagen (HTTP $code)")
+                }
+                JSONObject(Http.readTextBounded(conn.inputStream, MAX_API_JSON_BYTES))
             }
 
-            val tag = json.optString("tag_name")
-            val remote = Regex("(\\d+)$").find(tag)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            val current = currentVersionCode(ctx)
+            val tag = if (json.isNull("tag_name")) "" else json.optString("tag_name")
+            val remote = parseVersionCode(tag)
+            if (remote == null || remote <= 0) {
+                setStatus(ctx, "Ungültiges Release-Tag auf GitHub: $tag")
+                return
+            }
+            val currentInfo = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+            val current = versionCodeOf(currentInfo)
+            val currentName = currentInfo.versionName?.takeIf { it.isNotBlank() }
+                ?.let { if (it.startsWith("v")) it else "v$it" } ?: "v$current"
             if (remote <= current) {
                 prefs(ctx).edit().remove("pending").apply()
-                setStatus(ctx, "Kein Update verfügbar: v1.0.$current ist die neueste Version " +
+                setStatus(ctx, "Kein Update verfügbar: $currentName ist die neueste Version " +
                     "(neuestes Release auf GitHub: $tag)")
                 lastCheckUpToDate = true
                 return
@@ -214,9 +319,16 @@ object Updater {
                 // Status nicht überschreiben: dort steht der Grund des Fehlschlags
                 return
             }
-            if (isReleaseSigned(ctx) == false) {
-                setStatus(ctx, "$tag verfügbar. $WRONG_KEY_HINT")
-                return
+            when (isReleaseSigned(ctx)) {
+                true -> Unit
+                false -> {
+                    setStatus(ctx, "$tag verfügbar. $WRONG_KEY_HINT")
+                    return
+                }
+                null -> {
+                    setStatus(ctx, "$tag verfügbar. Signatur der installierten App konnte nicht geprüft werden.")
+                    return
+                }
             }
             val owner = isDeviceOwner(ctx)
             if (!owner && !allowPrompt) {
@@ -232,9 +344,9 @@ object Updater {
             var size = -1L
             json.optJSONArray("assets")?.let { assets ->
                 for (i in 0 until assets.length()) {
-                    val a = assets.getJSONObject(i)
-                    if (a.optString("name") == ASSET) {
-                        url = a.optString("browser_download_url")
+                    val a = assets.optJSONObject(i) ?: continue
+                    if (!a.isNull("name") && a.optString("name") == ASSET) {
+                        url = if (a.isNull("browser_download_url")) null else a.optString("browser_download_url")
                         size = a.optLong("size", -1L)
                     }
                 }
@@ -244,59 +356,57 @@ object Updater {
                 setStatus(ctx, "$tag hat keine $ASSET")
                 return
             }
-            if (size > MAX_APK_BYTES) {
-                setStatus(ctx, "$tag: APK unplausibel groß, übersprungen")
+            if (size <= 0L || size > MAX_APK_BYTES) {
+                setStatus(ctx, "$tag: APK-Größe ungültig ($size Bytes), übersprungen")
                 markFailed(ctx, remote)
                 return
             }
 
             setStatus(ctx, "lade $tag …")
-            val dl = open(downloadUrl)
-            Http.use(dl, 10 * 60_000L) {
-                if (dl.responseCode != 200) throw UpdateException("Download fehlgeschlagen (HTTP ${dl.responseCode})")
-                dl.inputStream.use { input -> file.outputStream().use { input.copyTo(it) } }
-            }
-            if (size > 0 && file.length() != size) {
+            downloadApk(downloadUrl, file)
+            if (file.length() != size) {
                 setStatus(ctx, "$tag: Download unvollständig (${file.length()} von $size Bytes)")
                 return
             }
 
-            // Eigene Prüfung vor der Installation: Paket, Version, Signatur
+            // Eigene Prüfung vor der Installation: Paket, Version, Signatur (fail-closed)
             val pm = ctx.packageManager
-            @Suppress("DEPRECATION")
-            val archive = pm.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNATURES)
-            @Suppress("DEPRECATION")
-            val installed = pm.getPackageInfo(ctx.packageName, PackageManager.GET_SIGNATURES)
-            @Suppress("DEPRECATION")
-            val archiveCode = archive?.versionCode ?: -1
+            val flags = signingFlags()
+            val archive = pm.getPackageArchiveInfo(file.path, flags)
+            val installed = pm.getPackageInfo(ctx.packageName, flags)
+            val archiveCode = archive?.let { versionCodeOf(it) } ?: -1
             if (archive == null || archive.packageName != ctx.packageName || archiveCode <= current) {
                 setStatus(ctx, "$tag: APK ungültig (Paket/Version), übersprungen")
                 markFailed(ctx, remote)
                 return
             }
             val archiveSigs = signatures(archive)
-            if (archiveSigs != null && archiveSigs != signatures(installed)) {
-                setStatus(ctx, "$tag: falsche Signatur, übersprungen. Neu-Installation per ADB nötig.")
+            val installedSigs = signatures(installed)
+            if (archiveSigs == null || installedSigs == null || archiveSigs != installedSigs) {
+                setStatus(ctx, "$tag: falsche oder fehlende Signatur, übersprungen. Neu-Installation per ADB nötig.")
                 markFailed(ctx, remote)
                 return
             }
 
             install(ctx, file, tag, archiveCode)
         } catch (e: UpdateException) {
-            setStatus(ctx, e.message!!)
+            setStatus(ctx, e.message)
         } catch (e: Exception) {
             setStatus(ctx, "Fehler: ${e.javaClass.simpleName} ${e.message ?: ""}".take(160))
         } finally {
             file.delete()
+            updateRunning.set(false)
         }
     }
 
     private fun install(ctx: Context, file: File, tag: String, versionCode: Int) {
         val installer = ctx.packageManager.packageInstaller
-        // Liegen gebliebene eigene Sitzungen (z. B. nie bestätigte) aufräumen,
-        // sonst erreicht ein Dauerbetrieb irgendwann das Sitzungs-Limit.
+        val activeSession = prefs(ctx).getInt("instSession", -1)
+        // Liegen gebliebene eigene inaktive Sitzungen aufräumen, ohne laufende/verfolgte anzufassen
         for (old in installer.mySessions) {
-            try { installer.abandonSession(old.sessionId) } catch (_: Exception) {}
+            if (!old.isActive && old.sessionId != activeSession) {
+                try { installer.abandonSession(old.sessionId) } catch (_: Exception) {}
+            }
         }
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         params.setAppPackageName(ctx.packageName)
@@ -329,7 +439,7 @@ object Updater {
 }
 
 /** Fehler mit einem Text, der so in den Einstellungen stehen kann. */
-private class UpdateException(message: String) : Exception(message)
+private class UpdateException(override val message: String) : Exception(message)
 
 /** Ergebnis der Installation. Ohne Device Owner muss am Tablet einmal bestätigt werden. */
 class UpdateResultReceiver : BroadcastReceiver() {
@@ -339,8 +449,12 @@ class UpdateResultReceiver : BroadcastReceiver() {
         when (val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 Updater.setStatus(context, "$tag wartet auf Bestätigung am Tablet (INSTALLIEREN drücken)")
-                @Suppress("DEPRECATION")
-                val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                val confirm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                }
                 if (confirm != null) {
                     try {
                         context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))

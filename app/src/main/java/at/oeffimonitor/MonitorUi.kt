@@ -135,34 +135,95 @@ private class FitRowsColumn(ctx: Context) : LinearLayout(ctx) {
     override fun measureChildWithMargins(child: View, parentWidthMeasureSpec: Int, widthUsed: Int, parentHeightMeasureSpec: Int, heightUsed: Int) =
         super.measureChildWithMargins(child, parentWidthMeasureSpec, widthUsed, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED), 0)
 
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        val topBound = paddingTop
+        val bottomBound = height - paddingBottom
+        for (i in 0 until childCount) {
+            val c = getChildAt(i)
+            if (c.visibility == View.GONE) continue
+            // INVISIBLE verhindert auch Klicks auf abgeschnittene Schaltflächen (z. B. leavePill)
+            val target = if (c.top >= topBound && c.bottom <= bottomBound) View.VISIBLE else View.INVISIBLE
+            if (c.visibility != target) c.visibility = target
+        }
+    }
+
     override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean =
         if (child.top < paddingTop || child.bottom > height - paddingBottom) false else super.drawChild(canvas, child, drawingTime)
 }
 
 /**
  * Spalte mit der großen Minutenzahl: Ist zu wenig Platz (viele Tafeln, Störungsmeldung,
- * Gehzeit-Zeile, „1 h 13 min“), wird die Zahl verkleinert statt abgeschnitten.
+ * Gehzeit-Zeile, „1 h 13 min“), wird die Zahl (und optional die Einheit) verkleinert statt abgeschnitten.
  */
-private class ShrinkColumn(ctx: Context, private val shrink: TextView, private val minPx: Float) : LinearLayout(ctx) {
+private class ShrinkColumn(
+    ctx: Context,
+    private val shrink: TextView,
+    private val minPx: Float,
+    private val linked: TextView? = null,
+) : LinearLayout(ctx) {
+    private val basePx = shrink.textSize
+    private val linkedBasePx = linked?.textSize ?: 0f
+    private var lastWidthLimit = -1
+    private var lastHeightLimit = -1
+    private var lastShrinkText: String? = null
+    private var lastLinkedText: String? = null
+    private var lastSize = basePx
+
     init { orientation = VERTICAL }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED) {
-            val limit = MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom
+        if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED &&
+            MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED
+        ) {
+            val heightLimit = MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom
             val widthLimit = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
-            val free = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-            for (attempt in 0 until 8) {
-                var need = 0
-                var widest = 0
-                for (i in 0 until childCount) {
-                    val c = getChildAt(i)
-                    if (c.visibility == View.GONE) continue
-                    c.measure(free, free)
-                    need += c.measuredHeight
-                    // Breite nur für die Zeile mit der Zahl; die Uhrzeit darunter darf umbrechen
-                    if (i == 0) widest = c.measuredWidth
+            val shrinkText = shrink.text.toString()
+            val linkedText = linked?.text?.toString()
+            val targetSize: Float
+            if (widthLimit == lastWidthLimit &&
+                heightLimit == lastHeightLimit &&
+                shrinkText == lastShrinkText &&
+                linkedText == lastLinkedText
+            ) {
+                targetSize = lastSize
+            } else {
+                val free = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                var size = basePx
+                // Vor der Schleife auf Ausgangsgröße zurücksetzen, damit die Zahl bei mehr Platz wieder wächst
+                if (kotlin.math.abs(shrink.textSize - size) > 0.01f) {
+                    shrink.setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
+                    linked?.setTextSize(TypedValue.COMPLEX_UNIT_PX, linkedBasePx)
                 }
-                if ((need <= limit && widest <= widthLimit) || shrink.textSize * 0.9f < minPx) break
-                shrink.setTextSize(TypedValue.COMPLEX_UNIT_PX, shrink.textSize * 0.9f)
+                while (size * 0.9f >= minPx || size == basePx) {
+                    var need = 0
+                    var widest = 0
+                    for (i in 0 until childCount) {
+                        val c = getChildAt(i)
+                        if (c.visibility == View.GONE) continue
+                        c.measure(free, free)
+                        need += c.measuredHeight
+                        // Breite nur für die Zeile mit der Zahl; die Uhrzeit darunter darf umbrechen
+                        if (i == 0) widest = c.measuredWidth
+                    }
+                    val next = size * 0.9f
+                    if ((need <= heightLimit && widest <= widthLimit) || next <= 0f || next < minPx || next >= size) break
+                    size = next
+                    val ratio = if (basePx > 0f) size / basePx else 1f
+                    shrink.setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
+                    linked?.setTextSize(TypedValue.COMPLEX_UNIT_PX, linkedBasePx * ratio)
+                }
+                lastWidthLimit = widthLimit
+                lastHeightLimit = heightLimit
+                lastShrinkText = shrinkText
+                lastLinkedText = linkedText
+                lastSize = size
+                targetSize = size
+            }
+            if (kotlin.math.abs(shrink.textSize - targetSize) > 0.01f) {
+                val ratio = if (basePx > 0f) targetSize / basePx else 1f
+                shrink.setTextSize(TypedValue.COMPLEX_UNIT_PX, targetSize)
+                linked?.setTextSize(TypedValue.COMPLEX_UNIT_PX, linkedBasePx * ratio)
             }
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
@@ -195,23 +256,27 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         /** Spätester Zeitpunkt zum Losgehen: Abfahrt samt Verspätung minus Gehzeit. */
         fun leaveAt(departure: Long, walk: Int): Long = departure - walk * 60_000L
 
-        /** Verspätung in ganzen Minuten (Echtzeit gegenüber Fahrplan), 0 wenn pünktlich oder ohne Echtzeit. */
-        fun delayMinutes(d: Departure): Int {
-            if (!d.realtime) return 0
+        /** Verspätung in ganzen Minuten (Echtzeit gegenüber Fahrplan), 0 wenn pünktlich, ohne Echtzeit oder < 30 s Abweichung. */
+        fun delayMinutes(time: Long, planned: Long, realtime: Boolean): Int {
+            if (!realtime) return 0
             // Wenige Sekunden über eine Minutengrenze (13:36:00 → 13:35:59) sind keine Abweichung
-            if (kotlin.math.abs(d.time - d.planned) < 30_000L) return 0
+            if (kotlin.math.abs(time - planned) < 30_000L) return 0
             // Aus den angezeigten Uhrzeiten (auf volle Minuten abgeschnitten) rechnen, damit
             // „15:35 +1 15:36“ stimmt und nicht aus Sekunden gerundet „+2“ daneben steht.
-            return (d.time.floorDiv(60_000L) - d.planned.floorDiv(60_000L)).toInt()
+            return (time.floorDiv(60_000L) - planned.floorDiv(60_000L)).toInt()
         }
+
+        /** Verspätung in ganzen Minuten (Echtzeit gegenüber Fahrplan), 0 wenn pünktlich oder ohne Echtzeit. */
+        fun delayMinutes(d: Departure): Int = delayMinutes(d.time, d.planned, d.realtime)
     }
 
     // Fest auf Wien: nach einem Zurücksetzen steht die Tablet-Zeitzone oft auf UTC.
     // de-AT liefert österreichische Monatsnamen („Jänner“).
     private val vienna: TimeZone = TimeZone.getTimeZone("Europe/Vienna")
-    private val localeAt = Locale("de", "AT")
+    private val localeAt = Locale.forLanguageTag("de-AT")
     private val timeFmt = SimpleDateFormat("HH:mm", localeAt).apply { timeZone = vienna }
     private val dateFmt = SimpleDateFormat("EEEE, d. MMMM", localeAt).apply { timeZone = vienna }
+    private val indentPaint = TextPaint()
 
     lateinit var clockView: TextView; private set
     lateinit var dateView: TextView; private set
@@ -226,7 +291,9 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
     lateinit var infoHint: TextView; private set
     lateinit var infoDetail: ScrollView; private set
     lateinit var alertView: LinearLayout; private set
+    private lateinit var alertScroll: ScrollView
     private var infos: List<TrafficInfo> = emptyList()
+    private var lastInfoNow: Long = System.currentTimeMillis()
     private var onTripTap: (LineBoard, Departure) -> Unit = { _, _ -> }
 
     fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, ctx.resources.displayMetrics).toInt()
@@ -257,7 +324,6 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
      */
     fun build(
         onLongPressHeader: () -> Unit,
-        onNightTap: () -> Unit,
         onTripTap: (LineBoard, Departure) -> Unit = { _, _ -> },
         onAlertTap: () -> Unit = {},
     ): View {
@@ -347,16 +413,22 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         }
         container.addView(infoDetail, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // Fällige Erinnerung über allem, Antippen beendet Ton und Hinweis
+        // Fällige Erinnerung über allem (scrollbar auf kleinen Bildschirmen), Antippen beendet Ton und Hinweis
         alertView = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setBackgroundColor(Palette.moos)
             setPadding(dp(32f), dp(24f), dp(32f), dp(24f))
-            visibility = View.GONE
             setOnClickListener { onAlertTap() }
         }
-        container.addView(alertView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        alertScroll = ScrollView(ctx).apply {
+            setBackgroundColor(Palette.moos)
+            isFillViewport = true
+            visibility = View.GONE
+            setOnClickListener { onAlertTap() }
+            addView(alertView, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        container.addView(alertScroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         nightOverlay = TextView(ctx).apply {
             setBackgroundColor(android.graphics.Color.BLACK)
@@ -366,8 +438,8 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             gravity = Gravity.CENTER
             text = NIGHT_HINT
             visibility = View.GONE
+            // Wecken übernimmt MainActivity.dispatchTouchEvent(); isClickable schluckt Fehltipps beim Ausblenden
             isClickable = true
-            setOnClickListener { onNightTap() }
         }
         container.addView(nightOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         return container
@@ -391,7 +463,8 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         weatherOutlook.setTextColor(if (w.wetSoon) Palette.ocker else Palette.stein)
     }
 
-    fun showInfos(infos: List<TrafficInfo>) {
+    fun showInfos(infos: List<TrafficInfo>, now: Long = System.currentTimeMillis()) {
+        lastInfoNow = now
         // Alle paar Sekunden mit denselben Meldungen aufgerufen: offene Ansicht nicht zurückspulen
         if (infos == this.infos) return
         this.infos = infos
@@ -400,20 +473,21 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             hideInfoDetail()
             return
         }
-        if (infoDetail.visibility == View.VISIBLE) showInfoDetail()
+        if (infoDetail.visibility == View.VISIBLE) showInfoDetail(now, keepScroll = true)
         val sb = SpannableStringBuilder()
         infos.forEachIndexed { i, ti ->
             if (i > 0) sb.append("      ")
             val head = (if (ti.lines.isNotEmpty()) ti.lines.joinToString(", ") + "  " else "") + ti.title
             sb.append(styled(head, ForegroundColorSpan(Palette.ocker), FontSpan(fonts.medium)))
-            if (ti.description.isNotEmpty()) sb.append("  ").append(ti.description)
+            if (ti.description.isNotEmpty() && ti.description != ti.title) sb.append("  ").append(ti.description)
         }
         infoView.text = sb
         infoBox.visibility = View.VISIBLE
     }
 
     /** Alle Störungsmeldungen ungekürzt. */
-    private fun showInfoDetail() {
+    private fun showInfoDetail(now: Long = lastInfoNow, keepScroll: Boolean = false) {
+        val savedScrollY = if (keepScroll) infoDetail.scrollY else 0
         val col = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(32f), dp(24f), dp(32f), dp(24f))
@@ -433,14 +507,14 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             // Die Wiener Linien schicken Titel und Beschreibung oft gleichlautend
             if (ti.description.isNotEmpty() && ti.description != ti.title) para(22f, Palette.kalk, fonts.regular, 6f, ti.description)
             if (ti.created != null) {
-                val today = System.currentTimeMillis()
-                val changed = ti.updated?.takeIf { it != ti.created }?.let { ", geändert " + TripTracker.clock(it, today) }.orEmpty()
-                para(18f, Palette.stein, fonts.regular, 6f, "Veröffentlicht " + TripTracker.clock(ti.created, today) + changed)
+                val changed = ti.updated?.takeIf { it != ti.created }?.let { ", geändert " + TripTracker.clock(it, now) }.orEmpty()
+                para(18f, Palette.stein, fonts.regular, 6f, "Veröffentlicht " + TripTracker.clock(ti.created, now) + changed)
             }
         }
         infoDetail.removeAllViews()
         infoDetail.addView(col, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         infoDetail.visibility = View.VISIBLE
+        if (keepScroll) infoDetail.post { infoDetail.scrollTo(0, savedScrollY) } else infoDetail.scrollTo(0, 0)
     }
 
     fun hideInfoDetail() {
@@ -460,7 +534,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         })
         line(72f, fonts.semibold, 0f, "Jetzt losgehen")
         line(34f, fonts.medium, 14f, "${r.line} nach ${r.towards}")
-        val delay = ((r.time.floorDiv(60_000L)) - r.planned.floorDiv(60_000L)).toInt()
+        val delay = delayMinutes(r.time, r.planned, r.realtime)
         val how = when {
             !r.realtime -> "laut Plan"
             delay > 0 -> "$delay min verspätet"
@@ -472,9 +546,12 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         if (stale) line(22f, fonts.medium, 10f, "Achtung: Fahrt zuletzt um ${timeFmt.format(Date(r.seenAt))} gemeldet, Zeit kann überholt sein")
         line(18f, fonts.regular, 26f, "Antippen schließt")
         alertView.visibility = View.VISIBLE
+        alertScroll.visibility = View.VISIBLE
+        alertScroll.scrollTo(0, 0)
     }
 
     fun hideAlert() {
+        alertScroll.visibility = View.GONE
         alertView.visibility = View.GONE
     }
 
@@ -535,7 +612,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             else -> 3
         }
         val rows = (boards.size + cols - 1) / cols
-        val scale = (if (rows <= 2) 1f else 2f / rows).coerceAtLeast(0.45f) * (if (cols == 3) 0.85f else 1f)
+        val scale = ((if (rows <= 2) 1f else 2f / rows) * (if (cols == 3) 0.85f else 1f)).coerceAtLeast(0.55f)
         val maxDeps = if (rows >= 3) 2 else 3
         val gap = dp(12f * scale)
         boards.chunked(cols).forEach { rowBoards ->
@@ -696,16 +773,17 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             else -> "${minutes / 60} h ${minutes % 60}" to "min"
         }
         val number = text(sz(if (minutes <= 0) 54f else if (minutes < 60) 80f else 46f), color, fonts.semibold).apply { text = num }
-        val col = ShrinkColumn(ctx, number, dp(sz(30f)).toFloat()).apply {
+        val unitView = if (unit.isNotEmpty()) text(sz(22f), Palette.stein, fonts.medium).apply {
+            text = unit
+            setPadding(dp(sz(6f)), 0, 0, 0)
+        } else null
+        val col = ShrinkColumn(ctx, number, dp(sz(30f)).toFloat(), unitView).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, dp(sz(12f)), 0)
         }
         val numRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; isBaselineAligned = true }
         numRow.addView(number)
-        if (unit.isNotEmpty()) numRow.addView(text(sz(22f), Palette.stein, fonts.medium).apply {
-            text = unit
-            setPadding(dp(sz(6f)), 0, 0, 0)
-        })
+        if (unitView != null) numRow.addView(unitView)
         col.addView(numRow)
         col.addView(text(sz(17f), Palette.stein).apply {
             text = detail
@@ -718,22 +796,27 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
     /** Die nächsten Abfahrten nach der ersten, untereinander (ohne Fahrplandaten). */
     private fun nextDepartures(b: LineBoard, deps: List<Departure>, now: Long, scale: Float, walk: Int, armed: (LineBoard, Departure) -> Boolean): View {
         fun sz(v: Float) = v * scale
-        val col = FitRowsColumn(ctx).apply { gravity = Gravity.CENTER_VERTICAL }
+        val col = FitRowsColumn(ctx)
         deps.forEachIndexed { i, d ->
-            col.addView(LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+            // Minuten- und Uhrzeitzeile gemeinsam verpacken, damit nie Minuten ohne Uhrzeit stehen bleiben
+            val item = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
                 if (i > 0) setPadding(0, dp(sz(10f)), 0, 0)
-                addView(text(sz(28f), if (d.realtime) Palette.kalk else Palette.stein, fonts.medium).apply {
-                    text = duration(minutesUntil(d, now))
-                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                leavePill(b, d, walk, armed, 18f, scale)?.let { addView(it) }
-            })
-            col.addView(text(sz(15f), Palette.stein).apply {
-                text = SpannableStringBuilder(timeText(d))
-                    .append(if (d.towards != b.towards) "  bis ${d.towards}" else "")
-                setPadding(0, dp(sz(2f)), 0, 0)
-            })
+                addView(LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(text(sz(28f), if (d.realtime) Palette.kalk else Palette.stein, fonts.medium).apply {
+                        text = duration(minutesUntil(d, now))
+                    }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    leavePill(b, d, now, walk, armed, 18f, scale)?.let { addView(it) }
+                })
+                addView(text(sz(15f), Palette.stein).apply {
+                    text = SpannableStringBuilder(timeText(d))
+                        .append(if (d.towards != b.towards) "  bis ${d.towards}" else "")
+                    setPadding(0, dp(sz(2f)), 0, 0)
+                })
+            }
+            col.addView(item)
         }
         return col
     }
@@ -752,7 +835,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
                 orientation = LinearLayout.HORIZONTAL
                 isBaselineAligned = true
                 setPadding(0, dp(sz(3f)), 0, dp(sz(3f)))
-                val leave = leavePill(b, d, walk, armed, 18f, scale)
+                val leave = leavePill(b, d, now, walk, armed, 18f, scale)
                 if (leave != null) {
                     addView(leave)
                     setOnClickListener { onTripTap(b, d) }
@@ -787,9 +870,11 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
         }
 
     /** „los 16:39“ zu einer folgenden Fahrt, zugleich Schaltfläche für die Erinnerung. */
-    private fun leavePill(b: LineBoard, d: Departure, walk: Int, armed: (LineBoard, Departure) -> Boolean, size: Float, scale: Float): View? {
+    private fun leavePill(b: LineBoard, d: Departure, now: Long, walk: Int, armed: (LineBoard, Departure) -> Boolean, size: Float, scale: Float): View? {
         if (walk <= 0) return null
-        val at = timeFmt.format(Date(leaveAt(d.time, walk)))
+        val leave = leaveAt(d.time, walk)
+        if (leave - now < 60_000L) return null
+        val at = timeFmt.format(Date(leave))
         return pill("los $at", armed(b, d), size, scale) { onTripTap(b, d) }
     }
 
@@ -821,11 +906,12 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             sb.append(styled(hourText, ForegroundColorSpan(Palette.stein), FontSpan(fonts.medium)))
             sb.append("   ")
             // Bricht eine Stunde um, beginnt die Folgezeile unter den Minuten, nicht unter der Stunde
-            val indent = TextPaint().apply {
-                textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, size, ctx.resources.displayMetrics)
-                typeface = fonts.medium
-                fontFeatureSettings = "tnum"
-            }.let { Math.round(it.measureText(hourText) + it.apply { typeface = fonts.regular }.measureText("   ")) }
+            indentPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, size, ctx.resources.displayMetrics)
+            indentPaint.fontFeatureSettings = "tnum"
+            indentPaint.typeface = fonts.medium
+            val hourWidth = indentPaint.measureText(hourText)
+            indentPaint.typeface = fonts.regular
+            val indent = Math.round(hourWidth + indentPaint.measureText("   "))
             for (m in mins) {
                 val t = "%02d".format(m % 60)
                 when {
@@ -838,7 +924,7 @@ class MonitorUi(private val ctx: Context, private val fonts: Fonts) {
             sb.setSpan(LeadingMarginSpan.Standard(0, indent), 0, sb.length, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
             col.addView(text(size, Palette.kalk).apply {
                 text = sb
-                maxLines = 2
+                maxLines = 4
                 setPadding(0, dp(sz(3f)), 0, dp(sz(3f)))
             })
         }

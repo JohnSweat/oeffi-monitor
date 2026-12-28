@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -51,19 +52,34 @@ data class TrafficInfo(
     /** Kurzer Grund im Wortlaut der Wiener Linien, z. B. „Falschparker (Blindengasse)“. */
     val reasonText: String
         get() {
-            val text = reason.ifEmpty { title.trim().replace(Regex("\\s*\\n\\s*"), ", ") }
+            val text = reason.ifEmpty { title.trim().replace(NEWLINE_WS, ", ") }
             return if (location.isEmpty() || text.contains(location)) text else "$text ($location)"
         }
 
     companion object {
+        private val NEWLINE_WS = Regex("\\s*\\n\\s*")
+
+        private fun containsReason(text: String, reason: String): Boolean {
+            val needle = reason.trim().lowercase(Locale.GERMAN)
+            if (needle.isEmpty()) return false
+            val pattern = Regex("(?<!\\p{L})" + Regex.escape(needle) + "(?!\\p{L})")
+            return pattern.containsMatchIn(text.lowercase(Locale.GERMAN))
+        }
+
         /**
          * Zur selben Störung gibt es neben der Meldung der Leitstelle („Falschparker“) oft viele
          * Kurztexte der Haltestellenanzeigen („Fahrtbehinderung, Falschparker“). Die fallen weg.
          */
         fun withoutRepeats(infos: Collection<TrafficInfo>): List<TrafficInfo> {
             val full = infos.filter { it.reason.isNotEmpty() }
-            return infos.filter { t -> t.reasonText.isNotBlank() && (t.reason.isNotEmpty() || full.none { f -> t.reasonText.contains(f.reason) && f.lines.any(t::concerns) }) }
-                .distinctBy { if (it.reason.isNotEmpty()) it.id + it.reasonText else it.reasonText + it.lines }
+            return infos.filter { t ->
+                t.reasonText.isNotBlank() && (t.reason.isNotEmpty() || full.none { f ->
+                    containsReason(t.reasonText, f.reason) && f.lines.any(t::concerns)
+                })
+            }.distinctBy {
+                if (it.reason.isNotEmpty()) Triple(it.id, it.title, it.reasonText)
+                else Pair(it.reasonText, it.lines.map { l -> l.uppercase(Locale.GERMAN) }.sorted())
+            }
         }
 
         /** Was die Wiener Linien für [line] gerade melden. Gilt für die Linie, nicht für einen bestimmten Bus. */
@@ -87,15 +103,39 @@ data class MonitorResult(
 object WlApi {
     private const val BASE = "https://www.wienerlinien.at/ogd_realtime/monitor"
     private const val INFOS = "https://www.wienerlinien.at/ogd_realtime/trafficInfoList"
+    private const val MAX_JSON_BYTES = 4L * 1024 * 1024
+
+    private val ISO_OFFSET_COLON = Regex("([+-]\\d{2}):(\\d{2})$")
+    private val ISO_FRAC = Regex("(\\.\\d+)([+-]\\d{4})$")
+    private val MULTI_WS = Regex("\\s+")
+
+    private fun JSONObject.optText(key: String): String = if (isNull(key)) "" else optString(key)
 
     private fun parseTime(s: String?): Long? {
         if (s.isNullOrBlank()) return null
-        // Format z. B. 2026-12-03T19:12:00.000+0100
-        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US)
-        return try { fmt.parse(s)?.time } catch (e: Exception) { null }
+        var norm = s.trim()
+        norm = when {
+            norm.endsWith("Z") || norm.endsWith("z") -> norm.dropLast(1) + "+0000"
+            else -> ISO_OFFSET_COLON.replace(norm, "$1$2")
+        }
+        norm = ISO_FRAC.replace(norm) { m ->
+            val frac = m.groupValues[1].substring(1)
+            val ms = frac.take(3).padEnd(3, '0')
+            ".$ms${m.groupValues[2]}"
+        }
+        // Format z. B. 2026-12-03T19:12:00.000+0100, +01:00 oder Z (mit/ohne .SSS)
+        val hasMillis = norm.indexOf('.') >= 0
+        val fmt = SimpleDateFormat(
+            if (hasMillis) "yyyy-MM-dd'T'HH:mm:ss.SSSZ" else "yyyy-MM-dd'T'HH:mm:ssZ",
+            Locale.US,
+        ).apply { isLenient = false }
+        val pos = ParsePosition(0)
+        val parsed = fmt.parse(norm, pos) ?: return null
+        return if (pos.index == norm.length) parsed.time else null
     }
 
     fun fetch(rbls: List<Int>, show: (rbl: Int, line: String) -> Boolean): MonitorResult {
+        if (rbls.isEmpty()) return MonitorResult(emptyList(), emptyList(), 0L, System.currentTimeMillis())
         val query = buildString {
             rbls.forEach { append("stopId=").append(it).append('&') }
             append("activateTrafficInfo=stoerungkurz&activateTrafficInfo=stoerunglang")
@@ -111,8 +151,13 @@ object WlApi {
         conn.setRequestProperty("Accept", "application/json")
         return Http.use(conn, 30_000L) {
             val code = conn.responseCode
-            if (code != 200) throw RuntimeException("HTTP $code")
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (code != 200) {
+                conn.errorStream?.close()
+                val retryAfter = if (code == 429 || code == 503) conn.getHeaderField("Retry-After")?.trim() else null
+                val suffix = if (!retryAfter.isNullOrEmpty()) " (Retry-After: $retryAfter)" else ""
+                throw RuntimeException("HTTP $code$suffix")
+            }
+            Http.readTextBounded(conn.inputStream, MAX_JSON_BYTES)
         }
     }
 
@@ -120,39 +165,42 @@ object WlApi {
         val now = System.currentTimeMillis()
         val root = JSONObject(body)
         val message = root.optJSONObject("message")
-        val serverTime = parseTime(message?.optString("serverTime"))
+        val serverTime = parseTime(message?.optText("serverTime"))
         val offset = if (serverTime != null) serverTime - now else 0L
 
         // Die API meldet Fehler (z. B. Datenbank nicht erreichbar, Ratenbegrenzung) auch mit HTTP 200.
         // messageCode 1 = OK. Sonst Fehler werfen, damit die letzten guten Daten stehen bleiben.
         val messageCode = message?.optInt("messageCode", -1) ?: -1
         if (messageCode != 1) {
-            throw RuntimeException("API-Fehler $messageCode ${message?.optString("value").orEmpty()}".trim())
+            throw RuntimeException("API-Fehler $messageCode ${message?.optText("value").orEmpty()}".trim())
         }
         val data = root.optJSONObject("data") ?: throw RuntimeException("API-Antwort ohne Daten")
         val boards = mutableListOf<LineBoard>()
         val monitors = data.optJSONArray("monitors") ?: JSONArray()
         for (i in 0 until monitors.length()) {
-            val mon = monitors.getJSONObject(i)
+            val mon = monitors.optJSONObject(i) ?: continue
             val props = mon.optJSONObject("locationStop")?.optJSONObject("properties")
-            val title = props?.optString("title").orEmpty()
+            val title = props?.optText("title").orEmpty()
             val rbl = props?.optJSONObject("attributes")?.optInt("rbl", 0) ?: 0
             val lines = mon.optJSONArray("lines") ?: continue
             for (j in 0 until lines.length()) {
-                val ln = lines.getJSONObject(j)
-                val name = ln.optString("name")
+                val ln = lines.optJSONObject(j) ?: continue
+                val name = ln.optText("name")
                 if (!show(rbl, name)) continue
-                val towards = cleanTowards(ln.optString("towards"))
+                val towards = cleanTowards(ln.optText("towards"))
                 val deps = mutableListOf<Departure>()
                 val depArr = ln.optJSONObject("departures")?.optJSONArray("departure") ?: JSONArray()
                 for (k in 0 until depArr.length()) {
-                    val d = depArr.getJSONObject(k)
+                    val d = depArr.optJSONObject(k) ?: continue
                     val dt = d.optJSONObject("departureTime") ?: continue
-                    val planned = parseTime(dt.optString("timePlanned"))
-                    val real = parseTime(dt.optString("timeReal"))
-                    val countdown = dt.optInt("countdown", -1)
-                    val t = real ?: planned ?: (serverTime ?: now) + countdown * 60_000L
-                    val vTowards = d.optJSONObject("vehicle")?.optString("towards")
+                    val planned = parseTime(dt.optText("timePlanned"))
+                    val real = parseTime(dt.optText("timeReal"))
+                    val hasCountdown = !dt.isNull("countdown")
+                    val countdownRaw = if (hasCountdown) dt.optInt("countdown", Int.MIN_VALUE) else Int.MIN_VALUE
+                    if (real == null && planned == null && countdownRaw == Int.MIN_VALUE) continue
+                    val countdown = if (countdownRaw != Int.MIN_VALUE) countdownRaw else -1
+                    val t = real ?: planned ?: (serverTime ?: now) + countdownRaw * 60_000L
+                    val vTowards = d.optJSONObject("vehicle")?.optText("towards")
                     deps += Departure(
                         time = t,
                         planned = planned ?: t,
@@ -194,12 +242,22 @@ object WlApi {
         val infos = mutableListOf<TrafficInfo>()
         val tis = data.optJSONArray("trafficInfos") ?: JSONArray()
         for (i in 0 until tis.length()) {
-            val ti = tis.getJSONObject(i)
-            if (ti.optString("status") == "resolved") continue
+            val ti = tis.optJSONObject(i) ?: continue
+            if (ti.optText("status") == "resolved") continue
             val related = mutableListOf<String>()
-            ti.optJSONArray("relatedLines")?.let { arr -> for (k in 0 until arr.length()) related += arr.optString(k) }
+            ti.optJSONArray("relatedLines")?.let { arr ->
+                for (k in 0 until arr.length()) {
+                    if (arr.isNull(k)) continue
+                    val line = arr.optString(k)
+                    if (line.isNotEmpty()) related += line
+                }
+            }
             val relatedStops = mutableSetOf<Int>()
-            ti.optJSONArray("relatedStops")?.let { arr -> for (k in 0 until arr.length()) relatedStops += arr.optInt(k) }
+            ti.optJSONArray("relatedStops")?.let { arr ->
+                for (k in 0 until arr.length()) {
+                    if (!arr.isNull(k)) relatedStops += arr.optInt(k)
+                }
+            }
             val atStop = relatedStops.any { it in rbls }
             // Kurztexte (Kategorie 3) gelten nur für die Anzeige der genannten Haltestellen
             val otherStopOnly = ti.optInt("refTrafficInfoCategoryId") == 3 && relatedStops.isNotEmpty() && !atStop
@@ -208,18 +266,18 @@ object WlApi {
             if (!relevant) continue
             val time = ti.optJSONObject("time")
             infos += TrafficInfo(
-                title = ti.optString("title"),
-                description = ti.optString("description").trim(),
+                title = ti.optText("title"),
+                description = ti.optText("description").trim(),
                 lines = related,
                 // Ohne Angabe schickt die API „undefined“
-                reason = ti.optString("reasonName").trim().takeUnless { it == "undefined" }.orEmpty(),
-                location = ti.optString("location").trim(),
-                start = parseTime(time?.optString("start")),
-                end = parseTime(time?.optString("end")),
-                id = ti.optString("name"),
-                created = parseTime(time?.optString("created")),
+                reason = ti.optText("reasonName").trim().takeUnless { it == "undefined" }.orEmpty(),
+                location = ti.optText("location").trim(),
+                start = parseTime(time?.optText("start")),
+                end = parseTime(time?.optText("end")),
+                id = ti.optText("name"),
+                created = parseTime(time?.optText("created")),
                 // Die Doku schreibt „lastupdate“, geliefert wird „lastUpdate“
-                updated = parseTime(time?.optString("lastUpdate")?.ifEmpty { null } ?: time?.optString("lastupdate")),
+                updated = parseTime(time?.optText("lastUpdate")?.ifEmpty { null } ?: time?.optText("lastupdate")),
             )
         }
         return TrafficInfo.withoutRepeats(infos)
@@ -227,8 +285,8 @@ object WlApi {
 
     /** Die API liefert Ziele manchmal in Großbuchstaben, z. B. "KARLSPLATZ U". */
     private fun cleanTowards(s: String): String {
-        val t = s.trim().replace(Regex("\\s+"), " ")
-        if (t.isEmpty() || t != t.uppercase()) return t
+        val t = s.trim().replace(MULTI_WS, " ")
+        if (t.isEmpty() || t != t.uppercase(Locale.GERMAN)) return t
         return t.lowercase(Locale.GERMAN).split(' ').joinToString(" ") { w ->
             if (w == "u") "U" else w.replaceFirstChar { it.titlecase(Locale.GERMAN) }
         }

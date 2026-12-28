@@ -29,7 +29,7 @@ adb shell dumpsys alarm | grep -q WatchdogReceiver || fail "Der Wächter ist nic
 adb shell am force-stop $PKG
 PREFS=/data/data/$PKG/shared_prefs/settings.xml
 # Mit cat zurückschreiben: sed -i legt die Datei neu an, dann gehört sie root und die App liest sie nicht
-adb shell "sed 's#</map>#<boolean name=\"kioskPaused\" value=\"true\" /></map>#' $PREFS > /data/local/tmp/s.xml && cat /data/local/tmp/s.xml > $PREFS"
+adb shell "if [ ! -f $PREFS ]; then echo 'settings.xml fehlt'; exit 1; elif grep -q '</map>' $PREFS; then sed 's#</map>#<boolean name=\"kioskPaused\" value=\"true\" /></map>#' $PREFS > /data/local/tmp/s.xml; else sed 's#<map */>#<map><boolean name=\"kioskPaused\" value=\"true\" /></map>#' $PREFS > /data/local/tmp/s.xml; fi && grep -q 'kioskPaused.*value=\"true\"' /data/local/tmp/s.xml && cat /data/local/tmp/s.xml > $PREFS && rm -f /data/local/tmp/s.xml"
 start
 wait_front || fail "App startet mit pausiertem Kiosk nicht."
 sleep 5
@@ -45,4 +45,5 @@ wait_front || fail "Der Wächter hat die App nicht zurückgeholt."
 
 adb logcat -d > emulator/logcat.txt
 if grep -A12 "FATAL EXCEPTION" emulator/logcat.txt; then echo "::error::Die App ist abgestürzt."; exit 1; fi
+if grep -A6 "ANR in $PKG" emulator/logcat.txt; then echo "::error::Die App hat nicht reagiert (ANR)."; exit 1; fi
 echo "Alles in Ordnung."

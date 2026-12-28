@@ -1,9 +1,12 @@
 package at.oeffimonitor
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 
 data class WeatherNow(
     val temperature: Double,
@@ -21,33 +24,57 @@ data class WeatherNow(
  */
 object WeatherApi {
     private const val HOURS = 8
+    private const val MAX_JSON_BYTES = 2L * 1024 * 1024
+    private val VIENNA = TimeZone.getTimeZone("Europe/Vienna")
 
     fun fetch(lat: Double, lon: Double): WeatherNow {
+        require(lat.isFinite() && lon.isFinite()) { "Ungültige Koordinaten" }
         val la = String.format(Locale.US, "%.2f", lat)
         val lo = String.format(Locale.US, "%.2f", lon)
         val url = "https://api.open-meteo.com/v1/forecast?latitude=$la&longitude=$lo" +
             "&current=temperature_2m,weather_code" +
             "&hourly=precipitation_probability,precipitation,weather_code" +
-            "&forecast_days=2&timezone=Europe%2FVienna"
+            "&forecast_days=2&timeformat=unixtime&timezone=Europe%2FVienna"
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 10_000
         conn.readTimeout = 15_000
         conn.setRequestProperty("User-Agent", "OeffiMonitor/1.0 (Android)")
         val body = Http.use(conn, 30_000L) {
             val code = conn.responseCode
-            if (code != 200) throw RuntimeException("Wetter HTTP $code")
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (code != 200) {
+                conn.errorStream?.close()
+                throw RuntimeException("Wetter HTTP $code")
+            }
+            Http.readTextBounded(conn.inputStream, MAX_JSON_BYTES)
         }
         return parse(body)
     }
 
+    private fun parseUnixTimeOrNull(obj: JSONObject, key: String): Long? {
+        if (obj.isNull(key)) return null
+        return (obj.opt(key) as? Number)?.toLong()?.takeIf { it > 0L }
+    }
+
+    private fun parseUnixTimeAt(arr: JSONArray, index: Int): Long? {
+        if (arr.isNull(index)) return null
+        return (arr.opt(index) as? Number)?.toLong()?.takeIf { it > 0L }
+    }
+
+    private fun hourOfUnix(sec: Long): Int {
+        val cal = Calendar.getInstance(VIENNA)
+        cal.timeInMillis = sec * 1000L
+        return cal.get(Calendar.HOUR_OF_DAY)
+    }
+
     fun parse(body: String): WeatherNow {
         val root = JSONObject(body)
-        val current = root.getJSONObject("current")
-        val temp = current.getDouble("temperature_2m")
+        val current = root.optJSONObject("current")
+            ?: throw IllegalStateException("Wetter-Antwort ohne 'current'")
+        val temp = current.optDouble("temperature_2m", Double.NaN)
+        if (temp.isNaN() || !temp.isFinite()) {
+            throw IllegalStateException("Ungültige Temperatur in Wetter-Antwort")
+        }
         val code = current.optInt("weather_code", -1)
-        // „2026-12-04T15:15“ → Stunde „2026-12-04T15“
-        val nowHour = current.optString("time").take(13)
 
         val hourly = root.optJSONObject("hourly")
         val times = hourly?.optJSONArray("time")
@@ -57,21 +84,50 @@ object WeatherApi {
 
         var outlook = ""
         var wet = false
-        if (times != null) {
-            var start = 0
-            while (start < times.length() && times.optString(start).take(13) < nowHour) start++
+        if (times != null && times.length() > 0) {
+            val currentUnix = parseUnixTimeOrNull(current, "time")
+            val useUnix = currentUnix != null || times.opt(0) is Number
+            val start = if (useUnix) {
+                val nowHourStart = currentUnix?.let { it - (it % 3600L) }
+                var idx = 0
+                while (idx < times.length()) {
+                    val ts = parseUnixTimeAt(times, idx)
+                    if (ts != null && (nowHourStart == null || ts >= nowHourStart)) break
+                    idx++
+                }
+                idx
+            } else {
+                // Rückwärtskompatibel für ISO-Zeitstrings ohne Offset (z. B. "2026-12-04T15:15")
+                val nowHour = if (current.isNull("time")) "" else current.optString("time").take(13)
+                var idx = 0
+                while (idx < times.length()) {
+                    val ts = if (times.isNull(idx)) "" else times.optString(idx)
+                    if (ts.length >= 13 && ts.take(13) >= nowHour) break
+                    idx++
+                }
+                idx
+            }
             val end = minOf(times.length(), start + HOURS)
             var lastHour = -1
+            var firstValid = -1
             for (i in start until end) {
-                val hour = times.optString(i).substring(11, 13).toIntOrNull() ?: continue
+                val hour = if (useUnix) {
+                    parseUnixTimeAt(times, i)?.let(::hourOfUnix) ?: continue
+                } else {
+                    val ts = if (times.isNull(i)) "" else times.optString(i)
+                    if (ts.length < 13) continue
+                    ts.substring(11, 13).toIntOrNull() ?: continue
+                }
+                if (firstValid < 0) firstValid = i
                 lastHour = hour
-                val p = prob?.optInt(i, 0) ?: 0
-                val mm = amount?.optDouble(i, 0.0) ?: 0.0
+                val p = if (prob == null || prob.isNull(i)) 0 else prob.optInt(i, 0).coerceAtLeast(0)
+                val mmRaw = if (amount == null || amount.isNull(i)) 0.0 else amount.optDouble(i, 0.0)
+                val mm = if (mmRaw.isNaN() || !mmRaw.isFinite()) 0.0 else mmRaw
                 if (p >= 50 || mm >= 0.3) {
-                    val c = codes?.optInt(i, -1) ?: -1
+                    val c = if (codes == null || codes.isNull(i)) -1 else codes.optInt(i, -1)
                     val what = if (isSnow(c)) "Schnee" else "Regen"
                     val pct = if (p > 0) " ($p %)" else ""
-                    outlook = if (i == start) "$what jetzt$pct" else "$what ab $hour Uhr$pct"
+                    outlook = if (i == firstValid) "$what jetzt$pct" else "$what ab $hour Uhr$pct"
                     wet = true
                     break
                 }

@@ -83,4 +83,28 @@ class TripStatsTest {
             listOf(n, n.copy(text = "Text neu"), n.copy(from = monday + day, to = monday + day + min), n.copy(id = "I2"))), now)
         assertTrue(p, p.contains("| 99A | Falschparker | 2 | 24.11.2026 |"))
     }
+
+    @Test fun haeufigstesZielUndHaltestelleUndEscapingUndSortierung() {
+        val trips = listOf(
+            TripRecord(monday, "109A", 2, "Halt <A> & B", "Ziel\\One|X", TripStatus.FORECAST, monday + 4 * min, monday),
+            TripRecord(monday + day, "109A", 2, "Halt <A> & B", "Ziel\\One|X", TripStatus.FORECAST, monday + day + 4 * min, monday + day),
+            TripRecord(monday + 2 * day, "109A", 2, "Ersatz", "Kurzführung", TripStatus.FORECAST, monday + 2 * day + 4 * min, monday + 2 * day),
+            TripRecord(monday, "13A", 1, "Mitte", "Nord", TripStatus.FORECAST, monday + 4 * min, monday),
+            TripRecord(monday, "2", 3, "Ring", "Ost", TripStatus.FORECAST, monday + 4 * min, monday),
+        )
+        val p = TripStats.page(MonthData(trips, emptyList()), now)
+        assertTrue(p, p.contains("<summary>Linie 109A, Halt &lt;A&gt; &amp; B Richtung Ziel\\One|X</summary>"))
+        val i2 = p.indexOf("<summary>Linie 2,")
+        val i13 = p.indexOf("<summary>Linie 13A,")
+        val i109 = p.indexOf("<summary>Linie 109A,")
+        assertTrue("Reihenfolge 2 < 13A < 109A: $i2 $i13 $i109", i2 in 0 until i13 && i13 < i109)
+    }
+
+    @Test fun tabelleEscapedBackslashVorPipe() {
+        val trips = (0..3).map {
+            TripRecord(monday + it * 7 * day, "99A", 1, "A\\|B", "End|Ziel", TripStatus.FORECAST, monday + it * 7 * day + 5 * min, monday + it * 7 * day)
+        }
+        val p = TripStats.page(MonthData(trips, emptyList()), now)
+        assertTrue(p, p.contains("| 99A | A\\\\\\|B | End\\|Ziel |"))
+    }
 }

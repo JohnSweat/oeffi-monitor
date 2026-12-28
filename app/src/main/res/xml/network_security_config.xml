@@ -1,9 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Android 7 kennt einige neuere Stammzertifikate (z. B. Let's Encrypt ISRG Root X1) nicht.
-     Daher werden sie hier zusätzlich zu den Systemzertifikaten mitgeliefert
-     (Wiener Linien, GitHub-API und GitHub-Downloads für das Selbst-Update). -->
+     Daher werden sie hier zusätzlich zu den Systemzertifikaten nur für die benötigten Domains
+     mitgeliefert (Wiener Linien, Open-Meteo, GitHub-API und GitHub-Downloads). -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">wienerlinien.at</domain>
+        <domain includeSubdomains="true">open-meteo.com</domain>
+        <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">githubusercontent.com</domain>
         <trust-anchors>
             <certificates src="system" />
             <certificates src="@raw/ca_certum_trusted_network_ca_2" />
@@ -20,5 +29,5 @@
             <certificates src="@raw/ca_ssl_com_root_certification_authority_rsa" />
             <certificates src="@raw/ca_usertrust_ecc_certification_authority" />
         </trust-anchors>
-    </base-config>
+    </domain-config>
 </network-security-config>

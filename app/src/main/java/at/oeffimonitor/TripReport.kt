@@ -12,7 +12,8 @@ object TripReport {
     private val at = Locale("de", "AT")
     private fun fmt(p: String) = SimpleDateFormat(p, at).apply { timeZone = TimeZone.getTimeZone("Europe/Vienna") }
     private fun hm(t: Long) = fmt("HH:mm").format(t)
-    private fun cell(s: String) = s.replace("|", "\\|").replace(Regex("\\s+"), " ").trim()
+    private fun flat(s: String) = s.replace(Regex("\\s+"), " ").trim()
+    private fun cell(s: String) = flat(s).replace("\\", "\\\\").replace("|", "\\|")
 
     /** „Dezember 2026“ für „2026-12“. */
     fun monthName(month: String): String = fmt("MMMM yyyy").format(fmt("yyyy-MM").parse(month)!!)
@@ -35,8 +36,9 @@ object TripReport {
             val known = trips.mapNotNull { it.delayMinutes }
             val max = known.maxOrNull()?.takeIf { it > 0 }
             // Kurzgeführte Fahrten haben ein anderes Ziel: das häufigste nennen
-            val towards = trips.groupingBy { it.towards }.eachCount().maxByOrNull { it.value }!!.key
-            append("| ${cell(k.first)} | ${cell(trips.last().stop)} | ${cell(towards)} | ${known.size} | ")
+            val towards = trips.groupingBy { it.towards }.eachCount().maxByOrNull { it.value }?.key.orEmpty()
+            val stop = trips.groupingBy { it.stop }.eachCount().maxByOrNull { it.value }?.key.orEmpty()
+            append("| ${cell(k.first)} | ${cell(stop)} | ${cell(towards)} | ${known.size} | ")
             append("${known.count { it >= LATE_MINUTES }} | ${max?.let { "$it min" } ?: "–"} |\n")
         }
 
@@ -51,7 +53,7 @@ object TripReport {
 
     /** Ende um Mitternacht als 24:00 schreiben. */
     private fun span(from: Long, to: Long) =
-        hm(from) + "–" + if (to == TripTracker.timeAt(from, 24 * 60)) "24:00" else hm(to)
+        hm(from) + "–" + if (to == TripTracker.timeAt(from, 24 * 60)) "24:00" else TripTracker.clock(to, from)
 
     private fun day(trips: List<TripRecord>, coverage: List<Coverage>, notices: List<LineNotice>): String = buildString {
         val any = trips.firstOrNull()?.planned ?: coverage.firstOrNull()?.from ?: notices.first().from
@@ -63,13 +65,14 @@ object TripReport {
         if (planOnly > 0) append(", nur mit Planzeit: $planOnly")
         append(".\n\n")
 
-        val late = trips.filter { (it.delayMinutes ?: 0) >= LATE_MINUTES }
+        val late = trips.filter { (it.delayMinutes ?: 0) >= LATE_MINUTES && it.forecast != null }
         if (late.isEmpty()) append("Keine beobachtete Fahrt war laut Prognose $LATE_MINUTES Minuten oder mehr zu spät.\n")
         else {
             append("| Planzeit | Prognose | Zu spät | Linie | Haltestelle | Richtung | Offizielle Meldung zur selben Zeit |\n")
             append("|---|---|---:|---|---|---|---|\n")
             for (t in late) {
-                append("| ${hm(t.planned)} | ${hm(t.forecast!!)} | **${t.delayMinutes} min** | ${cell(t.line)} | ")
+                val fc = t.forecast ?: continue
+                append("| ${hm(t.planned)} | ${TripTracker.clock(fc, t.planned)} | **${t.delayMinutes} min** | ${cell(t.line)} | ")
                 append("${cell(t.stop)} | ${cell(t.towards)} | ${cell(reason(t))} |\n")
             }
         }
@@ -79,8 +82,15 @@ object TripReport {
             append("| Veröffentlicht | Linie | Grund | Wortlaut | Störung von–bis | In den Live-Daten |\n|---|---|---|---|---|---|\n")
             for (n in notices.sortedWith(compareBy({ it.created ?: it.from }, { it.line }))) {
                 fun t(x: Long?) = x?.let { TripTracker.clock(it, n.from) }
-                val changed = t(n.updated).takeIf { it != t(n.created) }?.let { ", geändert $it" }.orEmpty()
-                append("| ${t(n.created)?.plus(changed) ?: "keine Angabe"} | ${cell(n.line)} | ${cell(n.reason)} | ${cell(n.text)} | ")
+                val published = t(n.created)
+                val changed = t(n.updated)?.takeIf { it != published }
+                val timeInfo = when {
+                    published != null && changed != null -> "$published, geändert $changed"
+                    published != null -> published
+                    changed != null -> "geändert $changed"
+                    else -> "keine Angabe"
+                }
+                append("| $timeInfo | ${cell(n.line)} | ${cell(n.reason)} | ${cell(n.text)} | ")
                 append(if (n.start == null && n.end == null) "keine Angabe" else "${t(n.start) ?: "?"}–${t(n.end) ?: "?"}")
                 append(" | ${span(n.from, n.to)} |\n")
             }
@@ -90,13 +100,25 @@ object TripReport {
         if (open.isNotEmpty()) {
             append("\n**Ungeklärt** (kein Beleg für einen Ausfall):\n\n")
             for (t in open) {
-                append("- ${hm(t.planned)}, Linie ${t.line}, ${t.stop} Richtung ${t.towards}: ")
-                append(
-                    if (t.status == TripStatus.NOT_LIVE) "steht im Fahrplan, kam in den Live-Daten nicht vor."
-                    else if (t.status == TripStatus.FROZEN) "zuletzt mit Abfahrt ${hm(t.forecast!!)} gemeldet, aber die Verspätung wurde nie kleiner."
-                    else "zuletzt um ${hm(t.lastSeen!!)} mit Abfahrt ${hm(t.forecast!!)} gemeldet, danach nicht mehr in den Live-Daten."
-                )
-                append(" Gemeldet zur selben Zeit: ${reason(t)}.\n")
+                append("- ${hm(t.planned)}, Linie ${flat(t.line)}, ${flat(t.stop)} Richtung ${flat(t.towards)}: ")
+                val desc = when (t.status) {
+                    TripStatus.NOT_LIVE -> "steht im Fahrplan, kam in den Live-Daten nicht vor."
+                    TripStatus.FROZEN -> t.forecast?.let {
+                        "zuletzt mit Abfahrt ${TripTracker.clock(it, t.planned)} gemeldet, aber die Verspätung wurde nie kleiner."
+                    } ?: "zuletzt mit eingefrorener Prognose gemeldet (keine Abfahrtszeit vorhanden)."
+                    else -> {
+                        val seen = t.lastSeen?.let { TripTracker.clock(it, t.planned) }
+                        val fc = t.forecast?.let { TripTracker.clock(it, t.planned) }
+                        when {
+                            seen != null && fc != null -> "zuletzt um $seen mit Abfahrt $fc gemeldet, danach nicht mehr in den Live-Daten."
+                            fc != null -> "zuletzt mit Abfahrt $fc gemeldet, danach nicht mehr in den Live-Daten."
+                            seen != null -> "zuletzt um $seen gemeldet, danach nicht mehr in den Live-Daten."
+                            else -> "vor der Abfahrt nicht mehr in den Live-Daten."
+                        }
+                    }
+                }
+                append(desc)
+                append(" Gemeldet zur selben Zeit: ${flat(reason(t))}.\n")
             }
         }
     }
@@ -126,7 +148,7 @@ object TripReport {
   fuhr, ist unbekannt.
 - **Ungeklärt:** Die Fahrt steht im Fahrplan, fehlte aber in den Live-Daten, oder sie verschwand dort vor der
   Abfahrt. Das kann ein Ausfall sein, aber auch eine Abweichung in den Daten. Dazu zählen auch Verspätungen ab
-  20 Minuten, die nie kleiner wurden: Bei einem fahrenden Bus sinkt die Verspätung alle paar Minuten ein wenig.
+  ${FrozenForecasts.LATE_MS / 60_000L} Minuten, bei denen sich die Prognose nicht bewegte: Dahinter steht vermutlich kein georteter Bus.
 - **Typisch** (Statistik): der Median, also die mittlere Abweichung, wenn man alle Fahrten der Größe nach ordnet.
 - **Regelmäßig** (Statistik): mindestens ${TripStats.MIN_TRIPS} beobachtete Fahrten, davon mehr als die Hälfte betroffen. Als zu spät
   zählen ab $LATE_MINUTES Minuten, als zu früh ab ${TripStats.EARLY_MINUTES} Minute. Gesetzliche Feiertage zählen nicht zum Wochentag.

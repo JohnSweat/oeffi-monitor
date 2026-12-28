@@ -52,4 +52,14 @@ class FrozenForecastsTest {
         assertEquals(listOf(true, true, true), shown(planned - 600 * sec, 1_025, 1_025, 1_025))
         assertEquals(true, visible(planned - 60 * sec, null))
     }
+
+    @Test fun uhrRueckwaertssprungUndClearSetzenZustandZurueck() {
+        assertEquals(20 * 60_000L, FrozenForecasts.LATE_MS)
+        assertEquals(listOf(false, true), shown(planned + 600 * sec, 2_430, 2_400))
+        // Rückwärtssprung der Uhr: alter Eintrag wird verworfen, kein fälschliches "lebendig"
+        assertEquals(false, visible(planned + 500 * sec, 2_430))
+        assertEquals(true, visible(planned + 530 * sec, 2_400))
+        filter.clear()
+        assertEquals(false, visible(planned + 560 * sec, 2_400))
+    }
 }

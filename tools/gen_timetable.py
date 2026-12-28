@@ -15,11 +15,11 @@ Zuordnung GTFS → RBL: GTFS-Haltepunkte heißen „at:49:<DIVA-Rest>:0:<n>“ u
 RBL-Nummer. Zugeordnet wird über (Station, Linie, nächste Station), wie sie auch die
 Fahrwegverläufe der Wiener Linien kennen; sonst über die kürzeste Entfernung.
 
-Format (UTF-8, gzip):
-  V 1
-  D <JJJJMMTT> <JJJJMMTT> …         die Tage, Index 0, 1, …
-  R <RBL> <Linie>                    ein Haltepunkt mit einer Linie
-  T <Tagesindizes,kommagetrennt> <Minuten,kommagetrennt>
+Format (UTF-8, gzip, Tab-getrennt):
+  V	1
+  D	<JJJJMMTT>	<JJJJMMTT> …       die Tage, Index 0, 1, …
+  R	<RBL>	<Linie>                  ein Haltepunkt mit einer Linie
+  T	<Tagesindizes,kommagetrennt>	<Minuten,kommagetrennt>
                                      Abfahrten an diesen Tagen, Minuten ab Mitternacht des
                                      Betriebstags (Werte ab 1440 = nach Mitternacht)
 """
@@ -27,6 +27,7 @@ import csv
 import datetime as dt
 import gzip
 import io
+import itertools
 import math
 import os
 import sys
@@ -37,21 +38,35 @@ from collections import Counter, defaultdict
 WL = "https://www.wienerlinien.at/ogd_realtime/doku/ogd/"
 GTFS_URL = WL + "gtfs/gtfs.zip"
 DAYS = 14
+MAX_FALLBACK_DIST_M = 300
+METERS_PER_DEGREE_LAT = 111_000
+VIENNA: dt.tzinfo
 try:
-    from zoneinfo import ZoneInfo
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
     VIENNA = ZoneInfo("Europe/Vienna")
-except Exception:  # pragma: no cover
+except (ImportError, ZoneInfoNotFoundError):  # pragma: no cover
     VIENNA = dt.timezone(dt.timedelta(hours=1))
 
 
 def fetch(url, target):
+    tmp = f"{target}.tmp"
     req = urllib.request.Request(url, headers={"User-Agent": "OeffiMonitor-Build"})
-    with urllib.request.urlopen(req, timeout=300) as r, open(target, "wb") as f:
-        while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
-                break
-            f.write(chunk)
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
+            total = 0
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                total += len(chunk)
+        if total == 0:
+            raise ValueError(f"Leere Antwort von {url}")
+        os.replace(tmp, target)
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def read_csv(path):
@@ -67,8 +82,11 @@ def gtfs_rows(z, name):
 def minutes(t):
     try:
         h, m, _s = t.split(":")
-        return int(h) * 60 + int(m)
-    except ValueError:
+        hi, mi = int(h), int(m)
+        if hi < 0 or mi < 0 or mi >= 60 or hi > 48:
+            return None
+        return hi * 60 + mi
+    except (AttributeError, ValueError):
         return None
 
 
@@ -83,7 +101,10 @@ def gtfs_diva(stop_id):
 def dist(a, b):
     # grobe Entfernung in Metern
     lat = math.radians((a[0] + b[0]) / 2)
-    return math.hypot((a[0] - b[0]) * 111_000, (a[1] - b[1]) * 111_000 * math.cos(lat))
+    return math.hypot(
+        (a[0] - b[0]) * METERS_PER_DEGREE_LAT,
+        (a[1] - b[1]) * METERS_PER_DEGREE_LAT * math.cos(lat),
+    )
 
 
 def main():
@@ -101,7 +122,11 @@ def main():
     line_name = {r["LineID"]: r["LineText"].strip() for r in read_csv(os.path.join(folder, "wienerlinien-ogd-linien.csv"))}
     patterns = defaultdict(list)
     for r in read_csv(os.path.join(folder, "wienerlinien-ogd-fahrwegverlaeufe.csv")):
-        patterns[(r["LineID"], r["PatternID"], r["Direction"])].append((int(r["StopSeqCount"]), r["StopID"]))
+        try:
+            seq_no = int(r["StopSeqCount"])
+        except (KeyError, ValueError):
+            continue
+        patterns[(r["LineID"], r["PatternID"], r["Direction"])].append((seq_no, r["StopID"]))
 
     def coords(rbl):
         try:
@@ -116,107 +141,134 @@ def main():
         if not line:
             continue
         ids = [s for _, s in sorted(seq) if s in hp]
-        for a, b in zip(ids, ids[1:]):
+        for a, b in itertools.pairwise(ids):
             key_to_rbl[(hp[a]["DIVA"], line, hp[b]["DIVA"])].add(a)
             rbls_by_diva_line[(hp[a]["DIVA"], line)].add(a)
 
     # ---- GTFS
-    z = zipfile.ZipFile(os.path.join(folder, "gtfs.zip"))
-    gstops = {}
-    for r in gtfs_rows(z, "stops.txt"):
-        try:
-            gstops[r["stop_id"]] = (float(r["stop_lat"]), float(r["stop_lon"]))
-        except (KeyError, ValueError):
-            pass
-    route_line = {r["route_id"]: r.get("route_short_name", "").strip() for r in gtfs_rows(z, "routes.txt")}
-    trips = {}
-    for r in gtfs_rows(z, "trips.txt"):
-        trips[r["trip_id"]] = (route_line.get(r["route_id"], ""), r["service_id"])
-
-    # Betriebstage: ab heute (Wien) DAYS Tage
     today = dt.datetime.now(VIENNA).date()
     dates = [today + dt.timedelta(days=i) for i in range(DAYS)]
     active = [set() for _ in dates]
-    names = set(z.namelist())
-    feed_first, feed_last = None, None  # Gültigkeit laut Kalender, nur für die Diagnose
-
-    def seen(d):
-        nonlocal feed_first, feed_last
-        feed_first = d if feed_first is None or d < feed_first else feed_first
-        feed_last = d if feed_last is None or d > feed_last else feed_last
-
-    if "calendar.txt" in names:
-        wd = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
-        for r in gtfs_rows(z, "calendar.txt"):
-            start = dt.datetime.strptime(r["start_date"], "%Y%m%d").date()
-            end = dt.datetime.strptime(r["end_date"], "%Y%m%d").date()
-            seen(start)
-            seen(end)
-            for i, d in enumerate(dates):
-                if start <= d <= end and r[wd[d.weekday()]] == "1":
-                    active[i].add(r["service_id"])
-    if "calendar_dates.txt" in names:
-        idx = {d.strftime("%Y%m%d"): i for i, d in enumerate(dates)}
-        for r in gtfs_rows(z, "calendar_dates.txt"):
-            if r["exception_type"] == "1":
-                try:
-                    seen(dt.datetime.strptime(r["date"], "%Y%m%d").date())
-                except ValueError:
-                    pass
-            i = idx.get(r["date"])
-            if i is None:
-                continue
-            if r["exception_type"] == "1":
-                active[i].add(r["service_id"])
-            elif r["exception_type"] == "2":
-                active[i].discard(r["service_id"])
-    needed = set().union(*active)
-    print(f"GTFS: {len(trips)} Fahrten, Kalender {feed_first} bis {feed_last}; "
-          f"Betriebstage {dates[0]} bis {dates[-1]}, davon mit Verkehr: "
-          f"{sum(1 for a in active if a)}")
-
-    # Abfahrten je (GTFS-Haltepunkt, Linie, service_id)
     events = defaultdict(list)
     votes = defaultdict(Counter)  # (GTFS-Haltepunkt, Linie) -> Counter(RBL)
 
-    def flush(trip_id, rows):
-        info = trips.get(trip_id)
-        if not info or not rows:
-            return
-        line, service = info
-        rows.sort()
-        for (_, sid, dep), nxt in zip(rows, rows[1:]):
-            # letzte Haltestelle einer Fahrt: dort fährt sie nicht mehr ab
-            d1, d2 = gtfs_diva(sid), gtfs_diva(nxt[1])
-            if d1 and d2:
-                for rbl in key_to_rbl.get((d1, line, d2), ()):
-                    votes[(sid, line)][rbl] += 1
-            if service in needed and dep is not None:
-                events[(sid, line, service)].append(dep)
+    with zipfile.ZipFile(os.path.join(folder, "gtfs.zip")) as z:
+        gstops = {}
+        for r in gtfs_rows(z, "stops.txt"):
+            try:
+                gstops[r["stop_id"]] = (float(r["stop_lat"]), float(r["stop_lon"]))
+            except (KeyError, ValueError):
+                pass
+        route_line = {r["route_id"]: r.get("route_short_name", "").strip() for r in gtfs_rows(z, "routes.txt")}
+        trips = {}
+        for r in gtfs_rows(z, "trips.txt"):
+            trips[r["trip_id"]] = (route_line.get(r["route_id"], ""), r["service_id"])
 
-    cur, buf = None, []
-    seen_trips = set()
-    for r in gtfs_rows(z, "stop_times.txt"):
-        tid = r["trip_id"]
-        if tid != cur:
+        names = set(z.namelist())
+        feed_first, feed_last = None, None  # Gültigkeit laut Kalender, nur für die Diagnose
+
+        def seen(d):
+            nonlocal feed_first, feed_last
+            feed_first = d if feed_first is None or d < feed_first else feed_first
+            feed_last = d if feed_last is None or d > feed_last else feed_last
+
+        if "calendar.txt" in names:
+            wd = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+            for r in gtfs_rows(z, "calendar.txt"):
+                try:
+                    start = dt.datetime.strptime(r["start_date"], "%Y%m%d").date()
+                    end = dt.datetime.strptime(r["end_date"], "%Y%m%d").date()
+                except (KeyError, ValueError):
+                    continue
+                seen(start)
+                seen(end)
+                for i, d in enumerate(dates):
+                    if start <= d <= end and r[wd[d.weekday()]] == "1":
+                        active[i].add(r["service_id"])
+        if "calendar_dates.txt" in names:
+            idx = {d.strftime("%Y%m%d"): i for i, d in enumerate(dates)}
+            for r in gtfs_rows(z, "calendar_dates.txt"):
+                if r["exception_type"] == "1":
+                    try:
+                        seen(dt.datetime.strptime(r["date"], "%Y%m%d").date())
+                    except ValueError:
+                        pass
+                i = idx.get(r["date"])
+                if i is None:
+                    continue
+                if r["exception_type"] == "1":
+                    active[i].add(r["service_id"])
+                elif r["exception_type"] == "2":
+                    active[i].discard(r["service_id"])
+        needed = set().union(*active)
+        print(f"GTFS: {len(trips)} Fahrten, Kalender {feed_first} bis {feed_last}; "
+              f"Betriebstage {dates[0]} bis {dates[-1]}, davon mit Verkehr: "
+              f"{sum(1 for a in active if a)}")
+
+        # Abfahrten je (GTFS-Haltepunkt, Linie, service_id)
+        def flush(trip_id, rows):
+            info = trips.get(trip_id)
+            if not info or not rows:
+                return
+            line, service = info
+            rows.sort(key=lambda x: x[0])
+            for (_, sid, dep), nxt in itertools.pairwise(rows):
+                # letzte Haltestelle einer Fahrt: dort fährt sie nicht mehr ab
+                d1, d2 = gtfs_diva(sid), gtfs_diva(nxt[1])
+                if d1 and d2:
+                    for rbl in key_to_rbl.get((d1, line, d2), ()):
+                        votes[(sid, line)][rbl] += 1
+                if service in needed and dep is not None:
+                    events[(sid, line, service)].append(dep)
+
+        cur, buf = None, []
+        seen_trips = set()
+        is_unsorted = False
+        for r in gtfs_rows(z, "stop_times.txt"):
+            tid = r["trip_id"]
+            if tid != cur:
+                if cur is not None:
+                    flush(cur, buf)
+                    seen_trips.add(cur)
+                if tid in seen_trips:
+                    print(f"Warnung: stop_times nicht nach Fahrt sortiert ({tid}), gruppiere vollständig", file=sys.stderr)
+                    is_unsorted = True
+                    break
+                cur, buf = tid, []
+            try:
+                seq = int(r["stop_sequence"])
+            except (KeyError, ValueError):
+                continue
+            buf.append((seq, r["stop_id"], minutes(r.get("departure_time") or r.get("arrival_time") or "")))
+        if not is_unsorted and cur is not None:
             flush(cur, buf)
-            if cur is not None:
-                seen_trips.add(cur)
-            if tid in seen_trips:
-                print(f"Warnung: stop_times nicht nach Fahrt sortiert ({tid})", file=sys.stderr)
-            cur, buf = tid, []
-        try:
-            seq = int(r["stop_sequence"])
-        except ValueError:
-            continue
-        buf.append((seq, r["stop_id"], minutes(r.get("departure_time") or r.get("arrival_time") or "")))
-    flush(cur, buf)
+        elif is_unsorted:
+            events.clear()
+            votes.clear()
+            by_trip = defaultdict(list)
+            for r in gtfs_rows(z, "stop_times.txt"):
+                try:
+                    seq = int(r["stop_sequence"])
+                except (KeyError, ValueError):
+                    continue
+                by_trip[r["trip_id"]].append(
+                    (seq, r["stop_id"], minutes(r.get("departure_time") or r.get("arrival_time") or ""))
+                )
+            for tid, rows in by_trip.items():
+                flush(tid, rows)
 
-    # GTFS-Haltepunkt + Linie -> RBL
+    # GTFS-Haltepunkt + Linie -> RBL (mit Cache)
+    resolved_cache = {}
+
     def resolve(sid, line):
-        v = votes.get((sid, line))
+        key = (sid, line)
+        if key in resolved_cache:
+            return resolved_cache[key]
+        v = votes.get(key)
         if v:
-            return v.most_common(1)[0][0]
+            top = v.most_common(1)[0][0]
+            resolved_cache[key] = top
+            return top
         d = gtfs_diva(sid)
         cands = rbls_by_diva_line.get((d, line), ()) if d else ()
         here = gstops.get(sid)
@@ -227,7 +279,9 @@ def main():
                 dd = dist(here, c)
                 if dd < best_d:
                     best, best_d = rbl, dd
-        return best if best_d < 300 else None
+        res = best if best_d < MAX_FALLBACK_DIST_M else None
+        resolved_cache[key] = res
+        return res
 
     per_rbl = defaultdict(lambda: [set() for _ in dates])  # (RBL, Linie) -> je Tag Minuten
     unmatched = 0
@@ -240,30 +294,38 @@ def main():
             if service in active[i]:
                 per_rbl[(rbl, line)][i].update(mins)
 
-    lines_out = 0
-    with gzip.open(out_path, "wt", encoding="utf-8", newline="\n", compresslevel=9) as f:
-        f.write("V\t1\n")
-        f.write("D\t" + "\t".join(d.strftime("%Y%m%d") for d in dates) + "\n")
-        for (rbl, line) in sorted(per_rbl, key=lambda k: (int(k[0]), k[1])):
-            days = per_rbl[(rbl, line)]
-            groups = defaultdict(list)
-            for i, mins in enumerate(days):
-                if mins:
-                    groups[tuple(sorted(mins))].append(i)
-            if not groups:
-                continue
-            f.write(f"R\t{rbl}\t{line}\n")
-            for mins, idxs in groups.items():
-                f.write("T\t" + ",".join(map(str, idxs)) + "\t" + ",".join(map(str, mins)) + "\n")
-                lines_out += 1
-    print(f"{len(per_rbl)} Haltepunkt/Linie-Paare, {lines_out} Fahrplanzeilen, "
-          f"{unmatched} Abfahrten ohne RBL, {os.path.getsize(out_path) // 1024} KB -> {out_path}")
     if not per_rbl:
         # Exit-Code 3: die Daten der Wiener Linien enthalten für den Zeitraum keine Abfahrten
         # (z. B. alter Fahrplan abgelaufen, neuer noch nicht veröffentlicht). Der Workflow
         # behält dann die bisherige Datei; andere Fehler enden mit Code 1.
         print("Keine Fahrpläne erzeugt", file=sys.stderr)
         sys.exit(3)
+
+    lines_out = 0
+    tmp_out = f"{out_path}.tmp"
+    try:
+        with gzip.open(tmp_out, "wt", encoding="utf-8", newline="\n", compresslevel=9) as f:
+            f.write("V\t1\n")
+            f.write("D\t" + "\t".join(d.strftime("%Y%m%d") for d in dates) + "\n")
+            for (rbl, line) in sorted(per_rbl, key=lambda k: (int(k[0]) if k[0].isdigit() else 0, k[0], k[1])):
+                days = per_rbl[(rbl, line)]
+                groups = defaultdict(list)
+                for i, mins in enumerate(days):
+                    if mins:
+                        groups[tuple(sorted(mins))].append(i)
+                if not groups:
+                    continue
+                f.write(f"R\t{rbl}\t{line}\n")
+                for mins, idxs in groups.items():
+                    f.write("T\t" + ",".join(map(str, idxs)) + "\t" + ",".join(map(str, mins)) + "\n")
+                    lines_out += 1
+        os.replace(tmp_out, out_path)
+    except Exception:
+        if os.path.exists(tmp_out):
+            os.remove(tmp_out)
+        raise
+    print(f"{len(per_rbl)} Haltepunkt/Linie-Paare, {lines_out} Fahrplanzeilen, "
+          f"{unmatched} Abfahrten ohne RBL, {os.path.getsize(out_path) // 1024} KB -> {out_path}")
 
 
 if __name__ == "__main__":

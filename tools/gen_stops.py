@@ -12,9 +12,9 @@ Format (Tab-getrennt, UTF-8):
   P <RBL> <Linie> <Richtung>   ein Haltepunkt einer Linie, gehört zur Station darüber
 """
 import csv
-import re
 import io
 import os
+import re
 import sys
 import urllib.request
 from collections import Counter, defaultdict
@@ -33,7 +33,10 @@ def load(name, folder):
         req = urllib.request.Request(BASE + fname, headers={"User-Agent": "OeffiMonitor-Build"})
         with urllib.request.urlopen(req, timeout=60) as r:
             text = r.read().decode("utf-8-sig")
-    return list(csv.DictReader(io.StringIO(text), delimiter=";"))
+    rows = list(csv.DictReader(io.StringIO(text), delimiter=";"))
+    if not rows:
+        raise ValueError(f"Leere CSV-Datei: {fname}")
+    return rows
 
 
 def clean(s):
@@ -61,7 +64,11 @@ def main():
 
     patterns = defaultdict(list)
     for r in patterns_csv:
-        patterns[(r["LineID"], r["PatternID"], r["Direction"])].append((int(r["StopSeqCount"]), r["StopID"]))
+        try:
+            seq_no = int(r["StopSeqCount"])
+        except (KeyError, ValueError):
+            continue
+        patterns[(r["LineID"], r["PatternID"], r["Direction"])].append((seq_no, r["StopID"]))
 
     # (RBL, Linie, Richtung) -> {Endhaltestelle: Länge des längsten Fahrwegs dorthin}
     ends = defaultdict(dict)
@@ -95,13 +102,13 @@ def main():
         by_diva[stop[rbl]["DIVA"]].append((rbl, line, " / ".join(names)))
 
     out = []
-    for diva, plats in by_diva.items():
+    for plats in by_diva.values():
         rbls = {p[0] for p in plats}
         name = Counter(clean(stop[r]["StopText"]) for r in rbls).most_common(1)[0][0]
         muni = Counter(clean(stop[r]["Municipality"]) for r in rbls).most_common(1)[0][0]
         if muni == "Wien":
             muni = ""
-        uniq = sorted(set(plats), key=lambda p: (line_sort_key(p[1]), p[2], int(p[0])))
+        uniq = sorted(set(plats), key=lambda p: (line_sort_key(p[1]), p[2], int(p[0]) if p[0].isdigit() else 0, p[0]))
         coords = []
         for r in rbls:
             try:
@@ -112,13 +119,23 @@ def main():
         lon = f"{sum(c[1] for c in coords) / len(coords):.5f}" if coords else ""
         out.append((name, muni, uniq, lat, lon))
 
+    if not out:
+        raise ValueError("Keine Haltestellen erzeugt")
+
     out.sort(key=lambda s: (s[0].lower(), s[1]))
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "w", encoding="utf-8", newline="\n") as f:
-        for name, muni, plats, lat, lon in out:
-            f.write(f"S\t{name}\t{muni}\t{lat}\t{lon}\n")
-            for rbl, line, towards in plats:
-                f.write(f"P\t{rbl}\t{line}\t{towards}\n")
+    tmp_out = f"{OUT}.tmp"
+    try:
+        with open(tmp_out, "w", encoding="utf-8", newline="\n") as f:
+            for name, muni, plats, lat, lon in out:
+                f.write(f"S\t{name}\t{muni}\t{lat}\t{lon}\n")
+                for rbl, line, towards in plats:
+                    f.write(f"P\t{rbl}\t{line}\t{towards}\n")
+        os.replace(tmp_out, OUT)
+    except Exception:
+        if os.path.exists(tmp_out):
+            os.remove(tmp_out)
+        raise
     print(f"{len(out)} Haltestellen, {sum(len(o[2]) for o in out)} Haltepunkte -> {os.path.normpath(OUT)}")
 
 
