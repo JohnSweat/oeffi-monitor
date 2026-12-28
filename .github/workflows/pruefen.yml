@@ -20,6 +20,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Fahrplan-Generator testen
+        run: python3 -m unittest discover tools
+
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
