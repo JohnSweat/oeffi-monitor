@@ -40,7 +40,7 @@ class TimetableTest {
         assertArrayEquals(intArrayOf(35, 300), Timetable.minutesAround(10, "99A", t("2027-03-29 00:30 +0200")))
         // 2027-11-01 00:30 CET liegt 25:30 h nach 2027-10-31 00:00 CEST
         assertArrayEquals(intArrayOf(35, 300), Timetable.minutesAround(10, "99A", t("2027-11-01 00:30 +0100")))
-        assertNull(Timetable.minutesAround(10, "98A", t("2027-03-29 00:30 +0200")))
+        assertNull(Timetable.minutesAround(10, "99B", t("2027-03-29 00:30 +0200")))
     }
 
     @Test fun kaputteTZeileMarkiertTagNichtAlsAbgedeckt() {

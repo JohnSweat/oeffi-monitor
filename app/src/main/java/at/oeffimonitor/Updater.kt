@@ -48,7 +48,9 @@ object Updater {
 
     private fun signingFlags(): Int =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            PackageManager.GET_SIGNING_CERTIFICATES
+            // Android 9 liest die Signatur einer APK-Datei nur mit dem alten Flag ein, sonst fehlt signingInfo
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
         } else {
             @Suppress("DEPRECATION")
             PackageManager.GET_SIGNATURES

@@ -49,6 +49,7 @@ echo.
 echo Haltestellen: RBL-Nummern eingeben, mit Komma getrennt (z. B. 1234,5678).
 echo Leer lassen, wenn sie schon eingestellt sind oder spaeter am Tablet
 echo (lange auf die Uhrzeit druecken).
+echo Schon eingestellte Haltestellen lassen sich nur am Tablet aendern.
 set "RBLS="
 set /p RBLS=RBL-Nummern: 
 if defined RBLS (

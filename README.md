@@ -20,7 +20,7 @@ Richtungen an. Die Reihenfolge der Tafeln lässt sich mit ↑ ändern.
 Die Liste aller Haltestellen (`app/src/main/assets/stops.tsv`) erzeugt
 `tools/gen_stops.py` bei jedem Build aus den offenen Daten der Wiener Linien.
 
-Alternativ per ADB (z. B. bei der Installation über `install.bat`):
+Alternativ per ADB, solange noch keine eingestellt sind (z. B. über `install.bat`):
 `adb shell am start -n at.oeffimonitor/.MainActivity --es rbls "1234,5678"`
 
 Datenquelle: Wiener Linien, Echtzeitdaten über data.gv.at, Lizenz CC BY 4.0.

@@ -323,6 +323,7 @@ class MainActivity : Activity() {
      * adb shell am start -n at.oeffimonitor/.MainActivity --es rbls "1234,5678" --es lines "13A"
      */
     private fun applyIntentConfig(intent: Intent?) {
+        val rbls = intent?.getStringExtra("rbls") ?: return
         val caller = callingPackage
         if (caller != null && caller != packageName) {
             Log.w(TAG, "Ignoriere Intent-Konfiguration von fremder App: $caller")
@@ -336,9 +337,11 @@ class MainActivity : Activity() {
             }
         } else if (caller != packageName && settings.rbls.isNotEmpty()) {
             Log.w(TAG, "Ignoriere Intent-Konfiguration auf API ${Build.VERSION.SDK_INT} bei bestehender Einrichtung")
+            if (settings.parseInts(rbls) != settings.rbls) {
+                toast("Haltestellen sind schon eingestellt. Zum Ändern lange auf die Uhr drücken.")
+            }
             return
         }
-        val rbls = intent?.getStringExtra("rbls") ?: return
         val parsed = settings.parseInts(rbls).filter { it in 1..MAX_RBL }.take(MAX_INTENT_RBLS)
         if (parsed.isEmpty()) return
         val rawLines = settings.parseLines(intent.getStringExtra("lines"))
