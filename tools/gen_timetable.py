@@ -13,7 +13,7 @@ Aufruf:
 
 Zuordnung GTFS → RBL: GTFS-Haltepunkte heißen „at:49:<DIVA-Rest>:0:<n>“ und kennen keine
 RBL-Nummer. Zugeordnet wird über (Station, Linie, nächste Station), wie sie auch die
-Fahrwegverläufe der Wiener Linien kennen; sonst über die kürzeste Entfernung.
+Fahrwegverläufe der Wiener Linien kennen. Passen mehrere oder keiner, zählt die kürzeste Entfernung.
 
 Format (UTF-8, gzip, Tab-getrennt):
   V	1
@@ -105,6 +105,16 @@ def dist(a, b):
         (a[0] - b[0]) * METERS_PER_DEGREE_LAT,
         (a[1] - b[1]) * METERS_PER_DEGREE_LAT * math.cos(lat),
     )
+
+
+def nearest(here, cands, coords):
+    """Nächstgelegener RBL aus [cands] samt Entfernung. Gleich weit: der mit der kleinsten Nummer,
+    damit jeder Lauf dasselbe Ergebnis liefert. RBL ohne Koordinaten kommen zuletzt."""
+    def rank(rbl):
+        c = coords(rbl)
+        return (dist(here, c) if here and c else math.inf, int(rbl) if rbl.isdigit() else math.inf, rbl)
+    best = min(cands, key=rank, default=None)
+    return best, (rank(best)[0] if best is not None else math.inf)
 
 
 def main():
@@ -264,22 +274,18 @@ def main():
         key = (sid, line)
         if key in resolved_cache:
             return resolved_cache[key]
+        here = gstops.get(sid)
         v = votes.get(key)
         if v:
-            top = v.most_common(1)[0][0]
-            resolved_cache[key] = top
-            return top
-        d = gtfs_diva(sid)
-        cands = rbls_by_diva_line.get((d, line), ()) if d else ()
-        here = gstops.get(sid)
-        best, best_d = None, 1e9
-        for rbl in cands:
-            c = coords(rbl)
-            if here and c:
-                dd = dist(here, c)
-                if dd < best_d:
-                    best, best_d = rbl, dd
-        res = best if best_d < MAX_FALLBACK_DIST_M else None
+            # Oft fahren an einer Station mehrere Haltepunkte dieselbe Linie zur selben nächsten Station,
+            # dann sind die Stimmen gleich verteilt und die Entfernung entscheidet
+            most = max(v.values())
+            res, _ = nearest(here, [rbl for rbl, n in v.items() if n == most], coords)
+        else:
+            d = gtfs_diva(sid)
+            res, away = nearest(here, rbls_by_diva_line.get((d, line), ()) if d else (), coords)
+            if away >= MAX_FALLBACK_DIST_M:
+                res = None
         resolved_cache[key] = res
         return res
 
