@@ -53,8 +53,19 @@ class WlApiTest {
                   "kaputt",
                   {
                     "status": "active",
-                    "name": "t1",
+                    "name": "empty",
                     "title": null,
+                    "description": null,
+                    "reasonName": null,
+                    "location": null,
+                    "relatedLines": ["U1", null],
+                    "relatedStops": [4120, null],
+                    "time": { "start": "2026-12-03T18:00:00Z" }
+                  },
+                  {
+                    "status": "active",
+                    "name": "t1",
+                    "title": "Bauarbeiten",
                     "description": "Beschreibung",
                     "reasonName": null,
                     "location": null,
@@ -84,7 +95,7 @@ class WlApiTest {
 
         val infos = WlApi.parseTrafficInfos(JSONObject(json).getJSONObject("data"), setOf("U1"), listOf(4120))
         assertEquals(1, infos.size)
-        assertEquals("", infos[0].title)
+        assertEquals("Bauarbeiten", infos[0].title)
         assertEquals("", infos[0].reason)
         assertEquals("", infos[0].location)
         assertNotNull(infos[0].start)

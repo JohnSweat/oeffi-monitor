@@ -259,7 +259,7 @@ class TripTrackerTest {
         val frozenReal = frozenPlanned + 4_304_000L
         val activePlanned = noon + 5 * min
         val activeReal = activePlanned + 2 * min
-        poll(noon, activeReal + 3 * min, jam = true) { t ->
+        poll(noon, maxOf(activeReal, frozenReal) + 3 * min, jam = true) { t ->
             buildList {
                 if (t <= frozenReal) add(dep(frozenPlanned, frozenReal))
                 if (t <= activeReal) add(dep(activePlanned, activeReal))
