@@ -14,7 +14,7 @@ enum class TripStatus(val key: String) {
     PLAN_ONLY("nur_planzeit"),
     /** Vor der gemeldeten Abfahrt aus den Live-Daten verschwunden, Ursache unbekannt. */
     VANISHED("verschwunden"),
-    /** Zuletzt mit großer, eingefrorener Verspätung gemeldet (siehe [FrozenForecasts]): Ob und wann der Bus fuhr, ist unbekannt. */
+    /** Zuletzt mit großer Verspätung gemeldet, die nie kleiner wurde (siehe [FrozenForecasts]): Ob und wann der Bus fuhr, ist unbekannt. */
     FROZEN("eingefroren"),
     /** Steht im Fahrplan, kam aber nie in den Live-Daten vor. Kein Beleg für einen Ausfall. */
     NOT_LIVE("nicht_in_live_daten");

@@ -24,15 +24,19 @@ class FrozenForecastsTest {
     @Test fun eingefroreneVerspaetungVerschwindet() =
         assertEquals(List(13) { false }, shown(planned + 600 * sec, *LongArray(13) { 4_304 }))
 
-    @Test fun echteGrosseVerspaetungErscheintSobaldSieSichBewegt() =
-        assertEquals(listOf(false, true, true, true), shown(planned + 600 * sec, 2_400, 2_431, 2_431, 2_422))
+    /** Fahrt um 00:29 am 28.12.2026: Die Abfahrt rückte mit der Uhr mit, der Bus kam nie näher. */
+    @Test fun mitDerUhrRutschendeVerspaetungVerschwindet() =
+        assertEquals(List(40) { false }, shown(planned + 600 * sec, *LongArray(40) { 2_326L + it * 30 + if (it % 7 == 3) -4 else 0 }))
 
-    @Test fun wachsendeVerspaetungIstDurchgehendZuSehen() =
-        assertEquals(List(5) { true }, shown(planned + 600 * sec, 1_150, 1_180, 1_210, 1_240, 1_270))
+    @Test fun echteGrosseVerspaetungErscheintSobaldSieSinkt() =
+        assertEquals(listOf(false, false, true, true), shown(planned + 600 * sec, 2_400, 2_431, 2_422, 2_440))
 
-    @Test fun bleibtEineVerspaetungStehenVerschwindetSieNachFuenfMinuten() {
-        shown(planned + 600 * sec, 2_400, 2_431)
-        assertEquals(List(10) { true } + false, shown(planned + 660 * sec, *LongArray(11) { 2_431 }))
+    @Test fun verspaetungDieUeberZwanzigMinutenWaechstBleibt() =
+        assertEquals(List(6) { true }, shown(planned + 600 * sec, 1_150, 1_140, 1_180, 1_210, 1_240, 1_270))
+
+    @Test fun ohneSinkenVerschwindetSieNachZehnMinuten() {
+        shown(planned + 600 * sec, 2_431, 2_400)
+        assertEquals(List(20) { true } + false, shown(planned + 660 * sec, *LongArray(21) { 2_400 }))
     }
 
     /** Fahrt vom 25.12., 23:26: mit +90 s abgefahren und eine Stunde später mit +76 min wieder da. */
@@ -51,11 +55,11 @@ class FrozenForecastsTest {
 
     @Test fun uhrRueckwaertssprungUndClearSetzenZustandZurueck() {
         assertEquals(20 * 60_000L, FrozenForecasts.LATE_MS)
-        assertEquals(listOf(false, true), shown(planned + 600 * sec, 2_400, 2_430))
+        assertEquals(listOf(false, true), shown(planned + 600 * sec, 2_430, 2_400))
         // Rückwärtssprung der Uhr: alter Eintrag wird verworfen, kein fälschliches "lebendig"
         assertEquals(false, visible(planned + 500 * sec, 2_430))
-        assertEquals(true, visible(planned + 530 * sec, 2_450))
+        assertEquals(true, visible(planned + 530 * sec, 2_400))
         filter.clear()
-        assertEquals(false, visible(planned + 560 * sec, 2_450))
+        assertEquals(false, visible(planned + 560 * sec, 2_400))
     }
 }

@@ -104,7 +104,7 @@ object TripReport {
                 val desc = when (t.status) {
                     TripStatus.NOT_LIVE -> "steht im Fahrplan, kam in den Live-Daten nicht vor."
                     TripStatus.FROZEN -> t.forecast?.let {
-                        "zuletzt mit Abfahrt ${TripTracker.clock(it, t.planned)} gemeldet, aber die Prognose bewegte sich nicht."
+                        "zuletzt mit Abfahrt ${TripTracker.clock(it, t.planned)} gemeldet, aber die Verspätung wurde nie kleiner."
                     } ?: "zuletzt mit eingefrorener Prognose gemeldet (keine Abfahrtszeit vorhanden)."
                     else -> {
                         val seen = t.lastSeen?.let { TripTracker.clock(it, t.planned) }
